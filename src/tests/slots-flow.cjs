@@ -35,7 +35,7 @@ global.fetch = async (url, options) => {
   return {ok:true,json:async()=>rows};
  };
  result=await slotRequest('create',[],{begin:'2026-10-18T14:00:00',end:'2026-10-18T14:30:00'});
- assert.equal(result.created,true);
+ assert.equal(result.created,1);
  assert.equal(posts[posts.length-1].url,'/slots.json');
  assert.equal(new URLSearchParams(posts[posts.length-1].options.body).get('slot[begin_at]'),'2026-10-18T14:00:00');
  assert.equal(new URLSearchParams(posts[posts.length-1].options.body).get('slot[end_at]'),'2026-10-18T14:30:00');

@@ -18,31 +18,34 @@ async function slotRequest(action, expected, payload) {
     };
     let rows = await read();
 
-    if (action === 'create') {
+    if (action === 'create' || action === 'create-5') {
         const csrf = document.querySelector('meta[name="csrf-token"]')?.content;
         if (!csrf) throw new Error('Slot session expired. Open Intra and try again.');
-        const params = new URLSearchParams({
-            'slot[begin_at]': payload.begin,
-            'slot[end_at]': payload.end,
-        });
-        const response = await fetch('/slots.json', {
-            method: 'POST',
-            credentials: 'same-origin',
-            redirect: 'error',
-            headers: {
-                'X-CSRF-Token': csrf,
-                'X-Requested-With': 'XMLHttpRequest',
-                'Accept': 'application/json, text/javascript, */*; q=0.01',
-                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
-            },
-            body: params.toString()
-        });
-        if (!response.ok) {
-            const errData = await response.json().catch(() => ({}));
-            throw new Error(errData.message || 'Failed to create slot.');
+        const slotsToCreate = Array.isArray(payload) ? payload : [payload];
+        let createdCount = 0;
+        for (const item of slotsToCreate) {
+            try {
+                const params = new URLSearchParams({
+                    'slot[begin_at]': item.begin,
+                    'slot[end_at]': item.end,
+                });
+                const response = await fetch('/slots.json', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    redirect: 'error',
+                    headers: {
+                        'X-CSRF-Token': csrf,
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'Accept': 'application/json, text/javascript, */*; q=0.01',
+                        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
+                    },
+                    body: params.toString()
+                });
+                if (response.ok) createdCount++;
+            } catch (_) {}
         }
         rows = await read();
-        return {rows, created: true};
+        return {rows, created: createdCount};
     }
 
     let failed = 0, closed = 0;
@@ -77,7 +80,7 @@ var SlotsService = class SlotsService {
     run(action, id, callback, payload = null) {
         if (this.busy) return;
         const expected = action === 'all' ? this.rows.slice() : action === 'future' ? this.rows.filter(row => Date.parse(row.start) > Date.now()) : this.rows.filter(row => row.id === id);
-        if (action !== 'list' && action !== 'create' && !expected.length) { callback({rows: this.rows, error: 'Refresh slots before closing them.'}); return; }
+        if (action !== 'list' && action !== 'create' && action !== 'create-5' && !expected.length) { callback({rows: this.rows, error: 'Refresh slots before closing them.'}); return; }
         const {WebKit2, GLib} = imports.gi;
         this.busy = true;
         const view = this.view = new WebKit2.WebView({web_context: this.context});

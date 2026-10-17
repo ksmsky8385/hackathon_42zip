@@ -54,8 +54,11 @@ var Controller = class Controller {
         if (!this._slots?.length && !this._slotsError) textRow('No open slots.');
         const footer = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         footer.remove_all_children(); footer.set_style('padding: 6px 24px 6px 0; spacing: 8px;');
-        const open30m = new St.Button({label: '+30m Slot', can_focus: true, style_class: 'pingoose-clear-button'});
-        open30m.get_child()?.set_style?.('font-weight: bold; color: #85d6cb;');
+        const open5 = new St.Button({label: '+5 Slots (30m on/off)', can_focus: true, style_class: 'pingoose-clear-button'});
+        open5.get_child()?.set_style?.('font-weight: bold; color: #85d6cb;');
+        open5.connect('clicked', () => this._requestSlots('slots:open-5'));
+        footer.add_child(open5);
+        const open30m = new St.Button({label: '+30m', can_focus: true, style_class: 'pingoose-clear-button'});
         open30m.connect('clicked', () => this._requestSlots('slots:open-30m'));
         footer.add_child(open30m);
         const refresh = new St.Button({label: 'Refresh', can_focus: true, style_class: 'pingoose-clear-button'});
