@@ -27,6 +27,10 @@ const LOOKUPS_PER_MINUTE = 10;
 const INCOMING_LOOKUPS_PER_MINUTE = 5;
 const WAITING_RETRY = 30;
 const MAX_HISTORY = 200;
+const SAVE_DELAY = 1;
+const FILE_KEY = /^[a-z0-9._-]+$/;
+const KINDS = ['login', 'seat', 'local'];
+const TRUSTS = ['checking', 'waiting', 'match', 'claimed', 'absent', 'local', 'seat'];
 // Control lines start with RS and are never shown; HELLO and ACK do not count towards the rate limit.
 const CONTROL = '\x1e';
 const HELLO = '\x1ePINGOOSE/1 ';
@@ -97,7 +101,9 @@ var ChatService = class ChatService {
         this._inflight = new Map();
         this._budget = [];
         this._sources = new Map();
+        this._blocked = [];
         this._destroyed = false;
+        this._load();
     }
 
     // --- §12.1 lifetime -------------------------------------------------------------------------
@@ -151,6 +157,10 @@ var ChatService = class ChatService {
     destroy() {
         this._destroyed = true;
         this._cancel.cancel();
+        // Only conversations with unsaved changes are written, synchronously.
+        for (const conv of this._convs.values()) {
+            if (conv._dirty || conv._writing) this._saveNow(conv);
+        }
         for (const conn of [...this._open]) this._release(conn);
         for (const id of this._timers) GLib.source_remove(id);
         this._timers.clear();
@@ -163,12 +173,13 @@ var ChatService = class ChatService {
 
     get unread() {
         let total = 0;
-        for (const conv of this._convs.values()) if (!conv.request) total += conv.unread;
+        for (const conv of this._convs.values()) if (!conv.request && !this._isBlocked(conv)) total += conv.unread;
         return total;
     }
 
     get conversations() {
-        return [...this._convs.values()].sort((a, b) => b.lastActivity - a.lastActivity);
+        return [...this._convs.values()].filter(conv => !this._isBlocked(conv))
+            .sort((a, b) => b.lastActivity - a.lastActivity);
     }
 
     conversation(key) {
@@ -219,10 +230,40 @@ var ChatService = class ChatService {
     remove(key) {
         const conv = this._convs.get(key);
         if (!conv) return;
-        this._convs.delete(key);
+        this._discard(conv);
         for (const conn of [...conv._conns]) this._drop(conn);
-        this._clearTimer(conv._retry);
         this.emit('conversation-removed', key);
+    }
+
+    // Login rule for a seat match (or a conversation I opened by login), seat/IP otherwise:
+    // a login that was only claimed never enters the list.
+    block(key) {
+        const conv = this._convs.get(key);
+        if (!conv) return;
+        let rule;
+        if (conv.kind === 'login') rule = {kind: 'login', value: conv.key, label: `@${conv.key}`};
+        else if (conv.kind === 'local') rule = {kind: 'seat', value: 'local', label: 'local'};
+        else if (conv.seat) rule = {kind: 'seat', value: conv.seat, label: conv.seat};
+        else rule = {kind: 'ip', value: conv.key, label: conv.key};
+        rule.id = `${rule.kind}:${rule.value}`;
+        if (!this._blocked.some(other => other.id === rule.id)) this._blocked.push(rule);
+        this._saveBlocked();
+        for (const conn of [...conv._conns]) this._drop(conn);
+        this.emit('conversation-removed', key);
+    }
+
+    unblock(blockId) {
+        const index = this._blocked.findIndex(rule => rule.id === blockId);
+        if (index < 0) return;
+        const [rule] = this._blocked.splice(index, 1);
+        this._saveBlocked();
+        for (const conv of this._convs.values()) {
+            if (this._matches(rule, conv)) this._changed(conv);
+        }
+    }
+
+    get blocked() {
+        return this._blocked.map(({id, label}) => ({id, label}));
     }
 
     // --- internals: conversations ---------------------------------------------------------------
@@ -255,7 +296,28 @@ var ChatService = class ChatService {
 
     _changed(conv) {
         conv.online = conv._conns.some(conn => conv.kind !== 'login' || conn.verified);
-        if (this._alive(conv)) this.emit('conversation-changed', conv.key);
+        if (!this._alive(conv)) return;
+        this._dirty(conv);
+        if (!this._isBlocked(conv)) this.emit('conversation-changed', conv.key);
+    }
+
+    _discard(conv) {
+        if (this._convs.get(conv.key) === conv) this._convs.delete(conv.key);
+        conv._deleted = true;
+        this._clearTimer(conv._retry);
+        this._clearTimer(conv._saveTimer);
+        conv._saveTimer = 0;
+        try { this._file(conv.key)?.delete(null); } catch (_) { /* Never saved. */ }
+    }
+
+    _matches(rule, conv) {
+        if (rule.kind === 'login') return conv.kind === 'login' && conv.key === rule.value;
+        if (rule.kind === 'seat') return conv.kind === 'local' ? rule.value === 'local' : conv.kind === 'seat' && conv.seat === rule.value;
+        return conv.kind === 'seat' && !conv.seat && conv.key === rule.value;
+    }
+
+    _isBlocked(conv) {
+        return this._blocked.some(rule => this._matches(rule, conv));
     }
 
     _setTrust(conv, trust) {
@@ -280,6 +342,7 @@ var ChatService = class ChatService {
     _setEntry(conv, entry, state) {
         if (entry.state === state) return;
         entry.state = state;
+        this._dirty(conv);
         this.emit('entry-changed', conv.key, entry.id);
     }
 
@@ -584,6 +647,10 @@ var ChatService = class ChatService {
 
     // Files an incoming connection under its seat, 'local', or (unverified) its IP.
     _admit(conn) {
+        if (this._blocked.some(rule => (rule.kind === 'seat' && rule.value === conn.seat) || (rule.kind === 'ip' && rule.value === conn.ip))) {
+            this._release(conn);
+            return;
+        }
         let conv;
         if (conn.seat === 'local') conv = this._conversation('local', 'local');
         else if (conn.seat) conv = this._conversation(conn.seat, 'seat', {seat: conn.seat});
@@ -744,8 +811,22 @@ var ChatService = class ChatService {
 
     // Seat match for this live connection: file it (and only its own entries) under the login.
     _verify(conn, result) {
-        conn.verified = true;
         const from = conn.conv;
+        if (this._blocked.some(rule => rule.kind === 'login' && rule.value === result.login)) {
+            // Drop what this connection said before it was recognised, too.
+            const own = from.history.filter(entry => entry.connId === conn.id && entry.dir === 'in').length;
+            from.history = from.history.filter(entry => entry.connId !== conn.id);
+            from.unread -= Math.min(from.unread, own);
+            this._drop(conn);
+            if (!from.history.length && !from._conns.length && from.kind !== 'login') {
+                this._discard(from);
+                this.emit('conversation-removed', from.key);
+            } else {
+                this._changed(from);
+            }
+            return;
+        }
+        conn.verified = true;
         const conv = this._conversation(result.login, 'login');
         conv.trust = 'match';
         conv.login = result.login;
@@ -770,7 +851,7 @@ var ChatService = class ChatService {
             banner = moved.filter(entry => entry.dir === 'in').at(-1) ?? null;
             if (from.trust === 'checking') from.trust = from.seat ? 'seat' : 'claimed';
             const empty = !from.history.length && !from._conns.length;
-            if (empty) this._convs.delete(from.key);
+            if (empty) this._discard(from);
             this._changed(conv);
             this.emit('conversation-moved', from.key, conv.key);
             if (empty) this.emit('conversation-removed', from.key);
@@ -821,6 +902,136 @@ var ChatService = class ChatService {
                 if (!ok) this._drop(conn);
                 else this._pump(conn);
             });
+    }
+
+    // --- internals: history and block list (§6) -------------------------------------------------
+
+    _file(key) {
+        if (!this._stateDir || !FILE_KEY.test(key) || key === 'blocked') return null;
+        return Gio.File.new_for_path(GLib.build_filenamev([this._stateDir, `${key}.json`]));
+    }
+
+    _load() {
+        if (!this._stateDir) return;
+        if (this._stateDir.startsWith('~/')) this._stateDir = GLib.build_filenamev([GLib.get_home_dir(), this._stateDir.slice(2)]);
+        const directory = Gio.File.new_for_path(this._stateDir);
+        try {
+            GLib.mkdir_with_parents(this._stateDir, 0o700);
+            directory.set_attribute_uint32('unix::mode', 0o700, Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        } catch (_) {
+            this._stateDir = null;
+            return;
+        }
+        const blocked = this._readJson(directory.get_child('blocked.json'));
+        if (Array.isArray(blocked)) {
+            this._blocked = blocked.filter(rule => ['login', 'seat', 'ip'].includes(rule?.kind) && typeof rule.value === 'string' &&
+                typeof rule.label === 'string').map(({kind, value, label}) => ({id: `${kind}:${value}`, kind, value, label}));
+        }
+        let files = null;
+        try {
+            files = directory.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+            let info;
+            while ((info = files.next_file(null))) {
+                const key = info.get_name().replace(/\.json$/, '');
+                if (info.get_name() === key || !this._file(key)) continue;
+                this._restore(key, this._readJson(directory.get_child(info.get_name())));
+            }
+        } catch (_) { /* Keep whatever loaded. */ } finally { files?.close(null); }
+    }
+
+    _readJson(file) {
+        try {
+            return JSON.parse(ByteArray.toString(file.load_contents(null)[1]));
+        } catch (_) {
+            return null;
+        }
+    }
+
+    // Invalid files are skipped, never rewritten until the conversation changes.
+    _restore(key, data) {
+        if (data?.key !== key || !KINDS.includes(data.kind) || !Array.isArray(data.history)) return;
+        const history = data.history.filter(entry => typeof entry?.id === 'string' && ['in', 'out', 'sys'].includes(entry.dir) &&
+            typeof entry.text === 'string' && Number.isFinite(entry.ts)).slice(-MAX_HISTORY).map(entry => ({
+            id: entry.id, connId: typeof entry.connId === 'string' ? entry.connId : null, dir: entry.dir, text: entry.text, ts: entry.ts,
+            // Nothing is in flight after a restart.
+            state: entry.dir !== 'out' ? null : ['sent', 'legacy', 'unconfirmed'].includes(entry.state) ? entry.state : 'unconfirmed',
+        }));
+        const str = value => typeof value === 'string' ? value : null;
+        let trust = TRUSTS.includes(data.trust) ? data.trust : null;
+        if (data.kind === 'login') trust = trust === 'match' ? 'match' : 'absent';
+        else if (data.kind === 'local') trust = 'local';
+        else if (trust !== 'claimed') trust = str(data.seat) ? 'seat' : 'claimed';
+        const avatar = str(data.avatar);
+        const conv = this._conversation(key, data.kind, {
+            trust, seat: seatOf(data.seat), claimedLogin: trust === 'claimed' ? str(data.claimedLogin) : null,
+            request: data.request === true, unread: Number.isInteger(data.unread) && data.unread > 0 ? data.unread : 0,
+            lastActivity: Number.isFinite(data.lastActivity) ? data.lastActivity : history.at(-1)?.ts ?? 0, history,
+        });
+        if (trust === 'match') {
+            conv.login = key;
+            conv.name = str(data.name);
+            conv.avatar = avatar && GLib.file_test(avatar, GLib.FileTest.EXISTS) ? avatar : null;
+        }
+    }
+
+    _snapshot(conv) {
+        const {key, kind, trust, login, claimedLogin, name, avatar, seat, request, unread, lastActivity, history} = conv;
+        return ByteArray.fromString(JSON.stringify({key, kind, trust, login, claimedLogin, name, avatar, seat, request, unread,
+            lastActivity, history}));
+    }
+
+    _dirty(conv) {
+        if (!this._file(conv.key) || conv._deleted || this._destroyed) return;
+        conv._dirty = true;
+        if (!conv._saveTimer) conv._saveTimer = this._timeout(SAVE_DELAY, () => {
+            conv._saveTimer = 0;
+            this._save(conv);
+        });
+    }
+
+    // Atomic replace (temporary file, then rename) off the main loop.
+    _save(conv) {
+        const file = this._file(conv.key);
+        if (!file || conv._deleted || this._destroyed) return;
+        if (conv._writing) {
+            conv._again = true;
+            return;
+        }
+        conv._dirty = false;
+        conv._writing = true;
+        file.replace_contents_bytes_async(new GLib.Bytes(this._snapshot(conv)), null, false,
+            Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION, this._cancel, (_file, result) => {
+                try { file.replace_contents_finish(result); } catch (_) { conv._dirty = true; }
+                conv._writing = false;
+                if (conv._deleted) {
+                    // remove() ran while this write was in flight: it must not resurrect the file.
+                    const current = this._convs.get(conv.key);
+                    if (current) this._dirty(current);
+                    else try { file.delete(null); } catch (_) { /* Already gone. */ }
+                    return;
+                }
+                if (this._destroyed || !conv._again) return;
+                conv._again = false;
+                this._save(conv);
+            });
+    }
+
+    _saveNow(conv) {
+        try {
+            this._file(conv.key)?.replace_contents(this._snapshot(conv), null, false,
+                Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+            conv._dirty = false;
+        } catch (_) { /* Best effort at shutdown. */ }
+    }
+
+    _saveBlocked() {
+        if (!this._stateDir) return;
+        const rules = this._blocked.map(({kind, value, label}) => ({kind, value, label}));
+        try {
+            Gio.File.new_for_path(GLib.build_filenamev([this._stateDir, 'blocked.json'])).replace_contents(
+                ByteArray.fromString(JSON.stringify(rules)), null, false,
+                Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+        } catch (_) { /* Kept in memory. */ }
     }
 
     _stopService() {

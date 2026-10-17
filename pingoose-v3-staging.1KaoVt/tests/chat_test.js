@@ -546,6 +546,138 @@ test('lookup: concurrent requests are merged and successes cached for 60s', asyn
     await until(() => f.calls.length === 2, 'expired after 60s');
 });
 
+// ②-b History and blocking
+const readJson = path => JSON.parse(ByteArray.toString(GLib.file_get_contents(path)[1]));
+const mode = path => Gio.File.new_for_path(path).query_info('unix::mode', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null)
+    .get_attribute_uint32('unix::mode') & 0o777;
+const writeJson = (path, value) => GLib.file_set_contents(path, JSON.stringify(value));
+
+test('history: verifying moves only this connection\'s entries, not yesterday\'s', async () => {
+    const dir = tempDir();
+    const yesterday = Date.now() - 86400000;
+    writeJson(`${dir}/c2r3s4.json`, {key: 'c2r3s4', kind: 'seat', trust: 'seat', seat: 'c2r3s4', unread: 1, lastActivity: yesterday,
+        history: [{id: 'oldentry0001', connId: 'oldconn00001', dir: 'in', text: 'from yesterday\'s person', ts: yesterday, state: null}]});
+    const f = fixture({stateDir: dir});
+    assert(incoming(f.chat, 'c2r3s4').join('|') === 'from yesterday\'s person', 'restored seat history');
+    f.seats.b = 'c2r3s4';
+    f.reverse[LAN] = SEAT_HOST('c2r3s4');
+    f.forward[SEAT_HOST('c2r3s4')] = [LAN];
+    const client = await lanClient(f.port);
+    client.send(`${hello('b')}today\n`);
+    await until(() => incoming(f.chat, 'b').includes('today'), 'moved');
+    assert(incoming(f.chat, 'b').join('|') === 'today', `b has only today: ${incoming(f.chat, 'b')}`);
+    assert(incoming(f.chat, 'c2r3s4').join('|') === 'from yesterday\'s person', 'seat keeps yesterday');
+});
+
+test('history: order and unread of pre-verification messages are kept', async () => {
+    const f = fixture();
+    f.manual = true;
+    f.seats.b = 'c2r3s4';
+    f.reverse[LAN] = SEAT_HOST('c2r3s4');
+    f.forward[SEAT_HOST('c2r3s4')] = [LAN];
+    const client = await lanClient(f.port);
+    client.send(`${hello('b')}m1\nm2\nm3\n`);
+    await until(() => incoming(f.chat, 'c2r3s4').length === 3 && f.pending.length, 'three waiting on the seat');
+    assert(f.chat.conversation('c2r3s4').unread === 3, 'unread on the seat');
+    f.answer(f.pending.shift());
+    await until(() => incoming(f.chat, 'b').length === 3, 'moved');
+    assert(incoming(f.chat, 'b').join('|') === 'm1|m2|m3', `order: ${incoming(f.chat, 'b')}`);
+    assert(f.chat.conversation('b').unread === 3 && f.chat.unread === 3, 'unread moved');
+    assert(!f.chat.conversation('c2r3s4'), 'empty seat conversation removed');
+});
+
+test('history: a save finishing after delete does not bring the file back', async () => {
+    const dir = tempDir();
+    const f = fixture({listen: false, stateDir: dir});
+    f.chat.open('c9r9s9');
+    f.chat.send('c9r9s9', 'to be deleted');
+    const conv = f.chat.conversation('c9r9s9');
+    f.chat._save(conv);              // A write is now in flight...
+    f.chat.remove('c9r9s9');         // ...and the conversation is deleted before it completes.
+    await sleep(1500);               // Past the debounce too.
+    assert(!GLib.file_test(`${dir}/c9r9s9.json`, GLib.FileTest.EXISTS), 'file stays deleted');
+    assert(!f.chat.conversation('c9r9s9'), 'conversation gone');
+    assert(f.events.some(([signal, key]) => signal === 'conversation-removed' && key === 'c9r9s9'), 'removed signal');
+});
+
+test('history: private files, 200-entry cap, restored after restart', async () => {
+    const dir = `${tempDir()}/chat`;
+    const f = fixture({listen: false, stateDir: dir});
+    f.chat.open('c9r9s9');
+    for (let i = 0; i < 205; i++) f.chat.send('c9r9s9', `m${i}`);
+    await until(() => GLib.file_test(`${dir}/c9r9s9.json`, GLib.FileTest.EXISTS), 'saved after debounce', 3000);
+    assert(mode(dir) === 0o700 && mode(`${dir}/c9r9s9.json`) === 0o600, `modes ${mode(dir).toString(8)}/${mode(`${dir}/c9r9s9.json`).toString(8)}`);
+    f.chat.send('c9r9s9', 'last words');
+    f.chat.destroy();                // Flushes the unsaved change synchronously.
+    const saved = readJson(`${dir}/c9r9s9.json`);
+    assert(saved.history.length === 200 && saved.history.at(-1).text === 'last words', 'cap and flush on destroy');
+
+    const again = fixture({listen: false, stateDir: dir});
+    const conv = again.chat.conversation('c9r9s9');
+    assert(conv && conv.kind === 'seat' && conv.history.length === 200 && conv.history.at(-1).text === 'last words', 'restored');
+    assert(!conv.online && conv.history.every(entry => entry.state !== 'sending' && entry.state !== 'waiting'), 'nothing left in flight');
+});
+
+test('history: unchanged conversations are not rewritten on destroy', async () => {
+    const dir = tempDir();
+    writeJson(`${dir}/c2r3s4.json`, {key: 'c2r3s4', kind: 'seat', trust: 'seat', seat: 'c2r3s4', unread: 0, lastActivity: 1,
+        history: [{id: 'oldentry0001', connId: null, dir: 'in', text: 'x', ts: 1, state: null}], marker: true});
+    const f = fixture({listen: false, stateDir: dir});
+    f.chat.destroy();
+    assert(readJson(`${dir}/c2r3s4.json`).marker === true, 'file untouched');
+});
+
+test('block: an unverified claim is blocked by IP, never by the claimed login', async () => {
+    const dir = tempDir();
+    const f = fixture({stateDir: dir});
+    f.seats.b = 'c2r3s4';
+    f.reverse[LAN] = 'c2r3s4.attacker.test';
+    const client = await lanClient(f.port);
+    client.send(`${hello('b')}spam\n`);
+    await until(() => incoming(f.chat, LAN).includes('spam'), 'claimed conversation');
+    f.chat.block(LAN);
+    assert(f.chat.blocked.length === 1 && f.chat.blocked[0].label === LAN, `blocked: ${JSON.stringify(f.chat.blocked)}`);
+    assert(!f.chat.blocked.some(item => item.label.includes('b') && !LAN.includes('b')), 'login b not blocked');
+    assert(!f.chat.conversations.some(conv => conv.key === LAN), 'hidden from the list');
+    await until(() => client.closed, 'connection closed');
+    const retry = await lanClient(f.port);
+    await until(() => retry.closed, 'blocked source refused');
+    // The real b, verified from its seat, is unaffected.
+    f.reverse[LAN] = SEAT_HOST('c2r3s4');
+    f.forward[SEAT_HOST('c2r3s4')] = [LAN];
+    f.chat.unblock(f.chat.blocked[0].id);
+    assert(!f.chat.blocked.length && f.chat.conversations.some(conv => conv.key === LAN), 'unblocked and shown again');
+    const real = await lanClient(f.port);
+    real.send(`${hello('b')}real b\n`);
+    await until(() => incoming(f.chat, 'b').includes('real b'), 'b still reachable');
+});
+
+test('block: a seat match is blocked by login and survives restart', async () => {
+    const dir = tempDir();
+    const f = fixture({stateDir: dir});
+    f.seats.b = 'c2r3s4';
+    f.reverse[LAN] = SEAT_HOST('c2r3s4');
+    f.forward[SEAT_HOST('c2r3s4')] = [LAN];
+    const client = await lanClient(f.port);
+    client.send(`${hello('b')}hi\n`);
+    await until(() => f.chat.conversation('b')?.trust === 'match', 'match');
+    f.chat.block('b');
+    assert(f.chat.blocked.length === 1 && f.chat.blocked[0].label === '@b', `blocked: ${JSON.stringify(f.chat.blocked)}`);
+    assert(f.events.some(([signal, key]) => signal === 'conversation-removed' && key === 'b'), 'row removed');
+    await until(() => client.closed, 'connection closed');
+    f.chat.destroy();
+    assert(mode(`${dir}/blocked.json`) === 0o600, 'blocked list private');
+    const again = fixture({stateDir: dir});
+    assert(again.chat.blocked.length === 1 && again.chat.blocked[0].label === '@b', 'restored');
+    again.seats.b = 'c2r3s4';
+    again.reverse[LAN] = SEAT_HOST('c2r3s4');
+    again.forward[SEAT_HOST('c2r3s4')] = [LAN];
+    const back = await lanClient(again.port);
+    back.send(`${hello('b')}let me in\n`);
+    await until(() => back.closed, 'blocked login dropped after verification');
+    assert(!incoming(again.chat, 'b').includes('let me in') && !again.chat.unread, 'nothing shown');
+});
+
 async function main() {
     const filter = ARGV[0] ?? '';
     let failed = 0;
