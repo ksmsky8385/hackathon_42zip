@@ -423,10 +423,96 @@ class Pingoose {
         settings.addMenuItem(this._flashMenu);
         const devFile = Gio.File.new_for_path(`${Me.path}/devOptions.js`);
         if (devFile.query_exists(null)) Me.imports.devOptions.addOptions(settings, () => this._send('test'));
+        const slotsBtn = keepOpenAction('Evaluation Slots ❯', () => {
+            showSlotsView();
+        });
+        slotsBtn.label.set_style('font-weight: bold; color: #85d6cb;');
+        settings.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         const logoutBtn = keepOpenAction('Logout Intra', () => {
             this._promptLogoutWithSlotCheck(showSlotConfirmation);
         });
         logoutBtn.label.set_style('color: #ff6464; font-weight: bold;');
+
+        // Dedicated Slots Viewer View
+        const slotsViewSection = new PopupMenu.PopupMenuSection();
+        slotsViewSection.actor.visible = false;
+        settings.addMenuItem(slotsViewSection);
+
+        const slotsBackBtn = new PopupMenu.PopupMenuItem('‹ Back to Settings');
+        slotsBackBtn.connect('activate', () => {
+            slotsViewSection.actor.visible = false;
+            for (const actor of standardSettingsActors) actor.visible = true;
+        });
+        slotsViewSection.addMenuItem(slotsBackBtn);
+
+        const slotsTitle = new PopupMenu.PopupMenuItem('Manage Evaluation Slots', {reactive: false});
+        slotsTitle.label.add_style_class_name('pingoose-heading');
+        slotsViewSection.addMenuItem(slotsTitle);
+
+        const slotsContentItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        const slotsContentBox = new St.BoxLayout({vertical: true, style_class: 'pingoose-card', style: 'padding: 12px; spacing: 8px;'});
+        slotsContentItem.add_child(slotsContentBox);
+        slotsViewSection.addMenuItem(slotsContentItem);
+
+        const closeAllSlotsBtn = new PopupMenu.PopupMenuItem('모든 슬롯 닫기');
+        closeAllSlotsBtn.label.set_style('color: #ff6464; font-weight: bold;');
+        slotsViewSection.addMenuItem(closeAllSlotsBtn);
+
+        const showSlotsView = () => {
+            for (const actor of standardSettingsActors) actor.visible = false;
+            slotsViewSection.actor.visible = true;
+            closeAllSlotsBtn.actor.visible = false;
+
+            slotsContentBox.remove_all_children();
+            slotsContentBox.add_child(new St.Label({text: '슬롯 확인 중… (intranet query)', style: 'color: #9ca9b4;'}));
+
+            this._slotsService.fetchOpenSlots((code, slots) => {
+                slotsContentBox.remove_all_children();
+                if (code !== 200 && code !== 0) {
+                    slotsContentBox.add_child(new St.Label({
+                        text: `슬롯 조회 실패 (HTTP ${code}) - 인트라 세션을 확인해주세요.`,
+                        style: 'color: #ff6464;'
+                    }));
+                    return;
+                }
+                if (!slots || !slots.length) {
+                    slotsContentBox.add_child(new St.Label({
+                        text: '현재 열려 있는 평가 슬롯이 없습니다 (0개)',
+                        style: 'color: #85d6cb; font-weight: bold;'
+                    }));
+                    slotsContentBox.add_child(new St.Label({
+                        text: '새 슬롯을 열려면 인트라 Manage Slots 페이지를 이용하세요.',
+                        style: 'color: #9ca9b4; font-size: 0.85em;'
+                    }));
+                    return;
+                }
+
+                slotsContentBox.add_child(new St.Label({
+                    text: `열려 있는 슬롯 총 ${slots.length}개:`,
+                    style: 'font-weight: bold; font-size: 1em;'
+                }));
+
+                for (const slot of slots) {
+                    const row = new St.BoxLayout({vertical: false, style: 'spacing: 8px; padding: 4px 0;'});
+                    row.add_child(new St.Label({
+                        text: `• ${slot.timeText}`,
+                        style: 'color: #85d6cb; font-weight: bold;',
+                        x_expand: true
+                    }));
+                    slotsContentBox.add_child(row);
+                }
+
+                closeAllSlotsBtn.actor.visible = true;
+                closeAllSlotsBtn.activate = () => {
+                    slotsContentBox.remove_all_children();
+                    slotsContentBox.add_child(new St.Label({text: '슬롯 닫는 중…', style: 'color: #85d6cb; font-weight: bold;'}));
+                    this._slotsService.closeAllSlots(slots, (ok, count) => {
+                        Main.notify('Pingoose', `평가 슬롯 ${count}개를 모두 닫았습니다.`);
+                        showSlotsView();
+                    });
+                };
+            });
+        };
 
         // Slot confirmation view embedded inside Settings
         const slotBox = new St.BoxLayout({vertical: true, style_class: 'pingoose-card', style: 'padding: 14px; spacing: 8px;'});
@@ -445,7 +531,7 @@ class Pingoose {
         const slotCancelBtn = keepOpenAction('취소 (돌아가기)', () => {});
         slotCancelBtn.actor.visible = false;
 
-        const standardSettingsActors = [backBtn.actor, settingsTitle.actor, dark.actor, light.actor, sep1.actor, this._flashMenu.actor, logoutBtn.actor];
+        const standardSettingsActors = [backBtn.actor, settingsTitle.actor, dark.actor, light.actor, sep1.actor, this._flashMenu.actor, slotsBtn.actor, logoutBtn.actor];
 
         const showSlotConfirmation = openSlots => {
             for (const actor of standardSettingsActors) actor.visible = false;
