@@ -17,6 +17,7 @@ var LIMITS = {
     unverifiedIdle: 60,     // s without traffic: chat.py/legacy, claimed or still checking
     trustedIdle: 600,       // s without traffic: seat match or local
     blockTtl: 24 * 3600 * 1000,  // ms a seat/IP block lasts; login blocks are permanent
+    waitingRetry: 30,       // s before messages held by login-needed/rate-limited are tried again
 };
 const SEAT = /^c[0-9]+r[0-9]+s[0-9]+$/;
 const SEAT_HOST = /^(c[0-9]+r[0-9]+s[0-9]+)\.42gyeongsan\.kr$/;
@@ -32,7 +33,6 @@ const LOOKUP_FRESH = 60000;
 const NOT_FOUND_TTL = 30000;
 const LOOKUPS_PER_MINUTE = 10;
 const INCOMING_LOOKUPS_PER_MINUTE = 5;
-const WAITING_RETRY = 30;
 const MAX_HISTORY = 200;
 const ACK_TIMEOUT = 5;
 const MAX_SEEN = 500;
@@ -596,8 +596,9 @@ var ChatService = class ChatService {
             for (const entry of conv._outbox) this._setEntry(conv, entry, 'waiting');
             if (reason === 'login-needed') this._entry(conv, 'sys', '인트라 로그인이 필요해요', null);
             if (reason !== 'timeout') report(reason);
-            if (conv._outbox.length && reason !== 'login-needed')
-                conv._retry = this._timeout(WAITING_RETRY, () => { conv._retry = 0; if (conv._outbox.length) this._dial(conv); });
+            // The helper may log in or the limit may lift meanwhile; only queued messages retry.
+            if (conv._outbox.length)
+                conv._retry = this._timeout(LIMITS.waitingRetry, () => { conv._retry = 0; if (conv._outbox.length) this._dial(conv); });
             return;
         }
         this._setTrust(conv, 'absent');

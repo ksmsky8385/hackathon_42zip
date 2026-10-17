@@ -796,6 +796,20 @@ test('lookup: a reply arriving after the 5s timeout is still cached', async () =
     assert(f.calls.length === 1, `no second request: ${f.calls.length}`);
 });
 
+test('lookup: waiting messages retry after login-needed and rate-limited', async () => {
+    withLimits({waitingRetry: 1});
+    for (const error of ['login-needed', 'rate-limited']) {
+        const f = fixture({listen: false});
+        f.seats.b = {error};
+        f.chat.open('b');
+        f.chat.send('b', 'later');
+        await until(() => f.chat.conversation('b').trust === 'waiting' && f.calls.length === 1, `${error}: waiting`);
+        assert(outgoing(f.chat, 'b')[0].state === 'waiting', `${error}: entry waiting`);
+        f.seats.b = null;
+        await until(() => f.calls.length === 2, `${error}: retried`, 2500);
+    }
+});
+
 test('lookup: concurrent requests are merged and successes cached for 60s', async () => {
     const f = fixture({listen: false});
     f.manual = true;
