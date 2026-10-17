@@ -10,7 +10,8 @@ const ROOT = GLib.path_get_dirname(GLib.path_get_dirname(
 imports.searchPath.unshift(ROOT);
 const Chat = imports.chat;
 
-let nextPort = 20000 + GLib.random_int_range(0, 20000);
+// Below the kernel's ephemeral range (32768+), where client sockets could already hold a port.
+let nextPort = 20000 + GLib.random_int_range(0, 10000);
 const port = () => nextPort++;
 const cleanups = [];
 const later = fn => cleanups.push(fn);
@@ -198,7 +199,10 @@ function fixture({login = 'a', listen = true, peerPort = null, stateDir = null, 
     for (const signal of ['conversation-changed', 'conversation-moved', 'conversation-removed', 'entry-added',
         'entry-changed', 'open-failed', 'notify'])
         f.chat.connect(signal, (_chat, ...args) => f.events.push([signal, ...args]));
-    if (listen) f.chat.start();
+    if (listen) {
+        f.chat.start();
+        assert(f.chat.state === 'listening', `test port ${f.port} unavailable`);
+    }
     return f;
 }
 
