@@ -165,6 +165,9 @@ class Pingoose {
             this._notifications = [];
             this._renderCards();
         });
+        this._indicator.menu.addAction('로그아웃', () => {
+            this._logout();
+        });
 
         this._renderCards();
 
@@ -337,6 +340,35 @@ class Pingoose {
                 this._indicator.loadAvatarImage();
             }
         });
+    }
+
+    _logout() {
+        this._auth = null;
+        this._notifications = [];
+        this._seenIds.clear();
+
+        // 1. 세션 파일 삭제
+        const sessionFile = Gio.File.new_for_path(
+            GLib.build_filenamev([GLib.get_user_state_dir(), 'pingoose', 'session.json'])
+        );
+        try { sessionFile.delete(null); } catch (_) {}
+
+        // 2. 아바타 파일 삭제
+        for (const name of ['profile-avatar.jpg', 'profile-avatar']) {
+            const f = Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_state_dir(), 'pingoose', name]));
+            try { f.delete(null); } catch (_) {}
+        }
+
+        // 3. UI 초기화
+        if (this._indicator) {
+            this._indicator.profileName.text = '로그인 필요';
+            this._indicator.profileLogin.text = '';
+            this._indicator.avatar.set_style('');
+            this._indicator.avatar.set_child(new St.Icon({icon_name: 'avatar-default-symbolic', icon_size: 36}));
+            this._indicator.status.label.text = '로그아웃됨 · 새로고침을 눌러 로그인';
+            this._indicator.updateProjects([]);
+        }
+        this._renderCards();
     }
 
     _sendTestNotification() {
