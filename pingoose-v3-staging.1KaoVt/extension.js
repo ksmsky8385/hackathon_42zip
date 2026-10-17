@@ -233,7 +233,7 @@ const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMen
         const renderKey = JSON.stringify([data, deadlineText(data.deadline)]);
         if (renderKey === this.profileRenderKey) return;
         this.profileRenderKey = renderKey;
-        this.updateProjects(data);
+        if (Array.isArray(data.projects)) this.updateProjects(data);
         const number = (value, max) => Number.isFinite(value) && value >= 0 && value <= max ? value : null;
         const level = number(data.level, 1000);
         const progress = number(data.progress, 100);
@@ -264,6 +264,9 @@ const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMen
         const projects = data.projects.slice(0, 20).filter(project => project &&
             typeof project.name === 'string' && project.name.trim() &&
             typeof project.slug === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(project.slug));
+        if (this.lastProfile) {
+            this.lastProfile.projects = projects;
+        }
         const key = JSON.stringify([data.login, projects]);
         if (key === this.projectsKey) return;
         this.projectsKey = key;
