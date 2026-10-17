@@ -8,7 +8,15 @@ var PORT = 9000;
 var DOMAIN = '42gyeongsan.kr';
 var SEAT = /^c[0-9]+r[0-9]+s[0-9]+$/i;
 const MAX_LINE = 4096;
-const MAX_CONNECTIONS = 16;
+const MAX_CONNECTIONS = 8;
+const MAX_PER_IP = 2;
+const FIRST_LINE_TIMEOUT = 10;
+const IDLE_TIMEOUT = 600;
+const CONNECT_TIMEOUT = 3;
+const LINES_PER_SECOND = 5;
+// Control lines start with RS and are never shown; HELLO and ACK do not count towards the rate limit.
+const CONTROL = '\x1e';
+const UNMETERED = /^\x1e(PINGOOSE\/|ACK )/;
 const MAX_HISTORY = 200;
 const HOST = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
 
@@ -42,6 +50,8 @@ var ChatService = class ChatService {
         this._peers = new Map();
         this._cancel = new Gio.Cancellable();
         this._connections = 0;
+        this._perIp = new Map();
+        this._open = new Set();
         this._destroyed = false;
     }
 
@@ -117,9 +127,7 @@ var ChatService = class ChatService {
     destroy() {
         this._destroyed = true;
         this._cancel.cancel();
-        for (const peer of this._peers.values()) {
-            for (const conn of peer.connections) this._closeStream(conn);
-        }
+        for (const conn of [...this._open]) this._release(conn);
         this._peers.clear();
         this._stopService();
         this.disconnectAll();
@@ -166,42 +174,64 @@ var ChatService = class ChatService {
         if (!peer.host || this._connections >= MAX_CONNECTIONS) return;
         peer.connecting = true;
         this.emit('peer-changed', peer.key);
-        const client = new Gio.SocketClient({timeout: 5});
-        client.connect_to_host_async(peer.host, this.port, this._cancel, (_client, result) => {
-            let conn = null, error = null;
-            try { conn = client.connect_to_host_finish(result); } catch (e) { error = e; }
+        // Own deadline: SocketClient's timeout would also apply to every later read on the socket.
+        const cancel = new Gio.Cancellable();
+        const abort = this._cancel.connect(() => cancel.cancel());
+        let deadline = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, CONNECT_TIMEOUT, () => {
+            deadline = 0;
+            cancel.cancel();
+            return GLib.SOURCE_REMOVE;
+        });
+        const client = new Gio.SocketClient();
+        client.connect_to_host_async(peer.host, this.port, cancel, (_client, result) => {
+            let socket = null, error = null;
+            try { socket = client.connect_to_host_finish(result); } catch (e) { error = e; }
+            if (deadline) GLib.source_remove(deadline);
+            this._cancel.disconnect(abort);
             if (this._destroyed) return;
             peer.connecting = false;
             if (!this._alive(peer)) {
-                if (conn) this._closeStream(conn);
+                if (socket) this._closeStream({socket});
                 return;
             }
-            if (!conn) {
+            if (!socket || this._connections >= MAX_CONNECTIONS) {
+                if (socket) this._closeStream({socket});
                 const lost = peer.queue.length;
                 peer.queue = [];
-                this._record(peer, 'sys', `연결 실패: ${error?.message ?? 'unknown'}${lost ? ` (${lost}개 전송 안 됨)` : ''}`);
+                const reason = !socket && !deadline && cancel.is_cancelled() ? 'timed out' : error?.message ?? 'too many connections';
+                this._record(peer, 'sys', `연결 실패: ${reason}${lost ? ` (${lost}개 전송 안 됨)` : ''}`);
                 this.emit('peer-changed', peer.key);
                 return;
             }
             this._connections++;
             this._record(peer, 'sys', `${peer.host} 연결됨`);
-            this._attach(peer, conn);
+            this._attach(peer, this._wrap(socket, null));
         });
     }
 
-    _accept(conn) {
-        if (this._connections >= MAX_CONNECTIONS) {
-            this._closeStream(conn);
-            return;
-        }
-        this._connections++;
+    _wrap(socket, ip) {
+        const conn = {socket, ip, buffer: new Uint8Array(0), timer: 0, started: ip === null,
+            window: 0, lines: 0, closed: false};
+        this._open.add(conn);
+        return conn;
+    }
+
+    _accept(socket) {
         let address;
-        try { address = conn.get_remote_address().get_address(); } catch (_) {
-            this._connections--;
-            this._closeStream(conn);
+        try { address = socket.get_remote_address().get_address(); } catch (_) {
+            this._closeStream({socket});
             return;
         }
         const ip = address.to_string();
+        if (this._connections >= MAX_CONNECTIONS || (this._perIp.get(ip) ?? 0) >= MAX_PER_IP) {
+            this._closeStream({socket});
+            return;
+        }
+        this._connections++;
+        this._perIp.set(ip, (this._perIp.get(ip) ?? 0) + 1);
+        const conn = this._wrap(socket, ip);
+        // The first line must arrive soon, even while the reverse lookup below is pending.
+        this._arm(conn, FIRST_LINE_TIMEOUT);
         const admit = name => {
             const peer = this._peer(peerKey(name ?? ip), name ?? ip);
             this._record(peer, 'sys', `${name ?? ip} 에서 연결됨`);
@@ -215,45 +245,104 @@ var ChatService = class ChatService {
         Gio.Resolver.get_default().lookup_by_address_async(address, this._cancel, (resolver, result) => {
             let name = null;
             try { name = resolver.lookup_by_address_finish(result).toLowerCase().replace(/\.$/, ''); } catch (_) { /* No PTR. */ }
-            if (this._destroyed) {
-                this._closeStream(conn);
-                return;
-            }
+            if (this._destroyed || conn.closed) return;
             if (name?.endsWith(`.${DOMAIN}`)) admit(name);
             else if (address.get_is_site_local()) admit(null);
-            else {
-                this._connections--;
-                this._closeStream(conn);
-            }
+            else this._release(conn);
+        });
+    }
+
+    // Closes the socket of a connection that is not (or no longer) attached to a peer.
+    _release(conn) {
+        if (conn.closed) return;
+        conn.closed = true;
+        this._open.delete(conn);
+        if (conn.timer) GLib.source_remove(conn.timer);
+        conn.timer = 0;
+        this._connections--;
+        if (conn.ip !== null) {
+            const left = this._perIp.get(conn.ip) - 1;
+            if (left) this._perIp.set(conn.ip, left);
+            else this._perIp.delete(conn.ip);
+        }
+        this._closeStream(conn);
+    }
+
+    // (Re)starts the inactivity deadline; firing closes the connection.
+    _arm(conn, seconds) {
+        if (conn.timer) GLib.source_remove(conn.timer);
+        conn.timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, () => {
+            conn.timer = 0;
+            if (conn.peer) this._drop(conn.peer, conn);
+            else this._release(conn);
+            return GLib.SOURCE_REMOVE;
         });
     }
 
     _attach(peer, conn) {
+        conn.peer = peer;
         peer.connections.push(conn);
-        const input = new Gio.DataInputStream({base_stream: conn.get_input_stream(), close_base_stream: false});
-        this._read(peer, conn, input);
+        if (conn.started) this._arm(conn, IDLE_TIMEOUT);
+        this._read(peer, conn);
         this.emit('peer-changed', peer.key);
         this._flush(peer);
     }
 
-    _read(peer, conn, input) {
-        input.read_line_async(GLib.PRIORITY_DEFAULT, this._cancel, (stream, result) => {
-            let line = null, skip = false;
+    // Lines are split on raw bytes and decoded one by one, so a multibyte character split
+    // across reads stays intact and an over-long line is caught before it is buffered.
+    _read(peer, conn) {
+        conn.socket.get_input_stream().read_bytes_async(MAX_LINE, GLib.PRIORITY_DEFAULT, this._cancel, (stream, result) => {
+            let bytes = null;
             try {
-                [line] = stream.read_line_finish_utf8(result);
-            } catch (e) {
-                // Invalid UTF-8 consumes only that line; anything else ends the connection.
-                skip = e.matches?.(GLib.convert_error_quark(), GLib.ConvertError.ILLEGAL_SEQUENCE) ?? false;
-            }
-            if (this._destroyed) return;
-            if (line === null && !skip) {
+                bytes = stream.read_bytes_finish(result);
+            } catch (_) { /* Treated as end of stream. */ }
+            if (this._destroyed || conn.closed) return;
+            if (!bytes?.get_size()) {
                 this._drop(peer, conn);
                 return;
             }
-            const text = (line ?? '').replace(/\r$/, '').slice(0, MAX_LINE);
-            if (text.trim() && this._alive(peer)) this._record(peer, 'in', text);
-            this._read(peer, conn, stream);
+            const chunk = bytes.get_data();
+            const buffer = new Uint8Array(conn.buffer.length + chunk.length);
+            buffer.set(conn.buffer);
+            buffer.set(chunk, conn.buffer.length);
+            let start = 0;
+            for (let end = buffer.indexOf(10); end >= 0; end = buffer.indexOf(10, start)) {
+                const line = buffer.subarray(start, end);
+                start = end + 1;
+                if (line.length > MAX_LINE || !this._line(peer, conn, line)) {
+                    this._drop(peer, conn);
+                    return;
+                }
+            }
+            conn.buffer = buffer.slice(start);
+            if (conn.buffer.length > MAX_LINE) {
+                this._drop(peer, conn);
+                return;
+            }
+            this._read(peer, conn);
         });
+    }
+
+    // Handles one received line; returns false when the connection must be closed.
+    _line(peer, conn, bytes) {
+        let text;
+        try {
+            text = new TextDecoder('utf-8', {fatal: true}).decode(bytes).replace(/\r$/, '');
+        } catch (_) {
+            return true;
+        }
+        conn.started = true;
+        this._arm(conn, IDLE_TIMEOUT);
+        if (!UNMETERED.test(text)) {
+            const second = Math.floor(Date.now() / 1000);
+            if (conn.window !== second) {
+                conn.window = second;
+                conn.lines = 0;
+            }
+            if (++conn.lines > LINES_PER_SECOND) return false;
+        }
+        if (!text.startsWith(CONTROL) && text.trim() && this._alive(peer)) this._record(peer, 'in', text);
+        return true;
     }
 
     _flush(peer) {
@@ -261,7 +350,8 @@ var ChatService = class ChatService {
         const conn = peer.connections[peer.connections.length - 1];
         const text = peer.queue.shift();
         peer.writing = true;
-        conn.get_output_stream().write_all_async(ByteArray.fromString(`${text}\n`), GLib.PRIORITY_DEFAULT,
+        this._arm(conn, IDLE_TIMEOUT);
+        conn.socket.get_output_stream().write_all_async(ByteArray.fromString(`${text}\n`), GLib.PRIORITY_DEFAULT,
             this._cancel, (stream, result) => {
                 let ok = true;
                 try { stream.write_all_finish(result); } catch (_) { ok = false; }
@@ -279,8 +369,7 @@ var ChatService = class ChatService {
         const index = peer.connections.indexOf(conn);
         if (index < 0) return;
         peer.connections.splice(index, 1);
-        this._connections--;
-        this._closeStream(conn);
+        this._release(conn);
         if (!this._alive(peer)) return;
         if (!peer.connections.length) {
             this._record(peer, 'sys', '연결 끊김');
@@ -291,7 +380,7 @@ var ChatService = class ChatService {
     }
 
     _closeStream(conn) {
-        try { conn.close(null); } catch (_) { /* Already closed. */ }
+        try { conn.socket.close(null); } catch (_) { /* Already closed. */ }
     }
 };
 Signals.addSignalMethods(ChatService.prototype);
