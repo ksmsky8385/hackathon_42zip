@@ -112,15 +112,18 @@ function rawServer(listen, onPeer = () => {}) {
 }
 
 // A fake Pingoose that answers our hello with `login` (or runs onHello instead).
-function pingooseServer(listen, login, {onHello = null} = {}) {
-    return rawServer(listen, peer => {
+function pingooseServer(listen, login, {onHello = null, onMessage = null} = {}) {
+    const server = rawServer(listen, peer => {
         peer.onLine = line => {
+            const message = MSG.exec(line);
+            if (message) onMessage?.(peer, message[1], server.peers.indexOf(peer));
             if (!line.startsWith('\x1ePINGOOSE/1 ') || peer.greeted) return;
             peer.greeted = true;
             if (onHello) onHello(peer);
             else peer.send(hello(login));
         };
     });
+    return server;
 }
 
 function service(options) {
@@ -676,6 +679,104 @@ test('block: a seat match is blocked by login and survives restart', async () =>
     back.send(`${hello('b')}let me in\n`);
     await until(() => back.closed, 'blocked login dropped after verification');
     assert(!incoming(again.chat, 'b').includes('let me in') && !again.chat.unread, 'nothing shown');
+});
+
+// ③ Delivery confirmation
+const MSG = /^\x1eMSG ([a-z0-9]{12}) (.*)$/;
+const msgs = peer => peer.lines.map(line => MSG.exec(line)).filter(Boolean);
+
+// Fake Pingoose B behind the login gate; behaviour(peer, id) decides what to do with each MSG.
+function gatedPeer(behaviour) {
+    const bPort = port();
+    const server = pingooseServer(bPort, 'b', {onMessage: behaviour});
+    const f = fixture({listen: false, peerPort: bPort});
+    f.seats.b = 'c2r3s4';
+    f.forward[SEAT_HOST('c2r3s4')] = ['127.0.0.1'];
+    return {f, server};
+}
+
+test('ack: an ACK marks the message sent', async () => {
+    const {f, server} = gatedPeer((peer, id) => peer.send(`\x1eACK ${id}\n`));
+    f.chat.open('b');
+    f.chat.send('b', 'with receipt');
+    const entry = outgoing(f.chat, 'b')[0];
+    assert(entry.state === 'sending', 'sending first');
+    await until(() => entry.state === 'sent', 'sent after ACK');
+    const [match] = msgs(server.peers[0]);
+    assert(match[1] === entry.id && match[2] === 'with receipt', 'MSG carries the entry id');
+    assert(f.events.some(([signal, key, id]) => signal === 'entry-changed' && key === 'b' && id === entry.id), 'entry-changed');
+});
+
+test('ack: dropped before ACK -> unconfirmed -> resend keeps the id', async () => {
+    const {f, server} = gatedPeer((peer, id, index) => {
+        if (index === 0) peer.close();                 // First connection dies without an ACK.
+        else peer.send(`\x1eACK ${id}\n`);
+    });
+    f.chat.open('b');
+    f.chat.send('b', 'try twice');
+    const entry = outgoing(f.chat, 'b')[0];
+    await until(() => entry.state === 'unconfirmed', 'unconfirmed after drop');
+    f.chat.resend('b', entry.id);
+    assert(entry.state === 'sending', 'sending again');
+    await until(() => entry.state === 'sent', 'sent after resend', 5000);
+    const ids = server.peers.flatMap(peer => msgs(peer).map(match => match[1]));
+    assert(ids.length === 2 && ids.every(id => id === entry.id), `same id twice: ${ids}`);
+});
+
+test('ack: no ACK within 5 seconds -> unconfirmed', async () => {
+    const {f} = gatedPeer(() => {});
+    f.chat.open('b');
+    f.chat.send('b', 'into the void');
+    const entry = outgoing(f.chat, 'b')[0];
+    await sleep(4000);
+    assert(entry.state === 'sending', 'still sending at 4s');
+    await until(() => entry.state === 'unconfirmed', 'unconfirmed by 5s', 2500);
+});
+
+test('ack: a resent message is shown once and ACKed every time', async () => {
+    const f = fixture();
+    const first = await rawClient(f.port);
+    first.send(`${hello('x')}\x1eMSG abcdefabcdef once only\n\x1eMSG abcdefabcdef once only\n`);
+    await until(() => first.lines.filter(line => line === '\x1eACK abcdefabcdef').length === 2, 'two ACKs');
+    first.close();
+    const second = await rawClient(f.port);
+    second.send(`${hello('x')}\x1eMSG abcdefabcdef once only\n`);
+    await until(() => second.lines.includes('\x1eACK abcdefabcdef'), 'ACK on the new connection');
+    assert(incoming(f.chat, 'local').join('|') === 'once only', `shown once: ${incoming(f.chat, 'local')}`);
+});
+
+test('ack: MSG without a hello is not accepted', async () => {
+    const f = fixture();
+    const client = await rawClient(f.port);
+    client.send('\x1eMSG abcdefabcdef sneaky\nplain\n');
+    await until(() => incoming(f.chat, 'local').includes('plain'), 'plain line');
+    assert(!incoming(f.chat, 'local').includes('sneaky') && !client.lines.length, 'MSG ignored, nothing sent back');
+});
+
+test('ack: chat.py peer -> sent without confirmation (legacy)', async () => {
+    const pyPort = port();
+    const py = rawServer(pyPort);   // Never answers hello.
+    const f = fixture({listen: false, peerPort: pyPort});
+    f.forward[SEAT_HOST('c2r3s4')] = ['127.0.0.1'];
+    f.chat.open('c2r3s4');
+    f.chat.send('c2r3s4', 'hi chat.py');
+    const entry = outgoing(f.chat, 'c2r3s4')[0];
+    await until(() => py.peers[0]?.lines.includes('hi chat.py'), 'plain line after the hello wait', 5000);
+    assert(entry.state === 'legacy', `state ${entry.state}`);
+    await sleep(5500);
+    assert(entry.state === 'legacy', 'never turns into a failure');
+});
+
+test('ack: two ChatServices confirm end to end', async () => {
+    const b = fixture({login: 'b'});
+    const a = fixture({login: 'a', listen: false, peerPort: b.port});
+    a.seats.b = 'c2r3s4';
+    a.forward[SEAT_HOST('c2r3s4')] = ['127.0.0.1'];
+    a.chat.open('b');
+    a.chat.send('b', 'hello real b');
+    const entry = outgoing(a.chat, 'b')[0];
+    await until(() => entry.state === 'sent', 'sent');
+    assert(incoming(b.chat, 'local').join('|') === 'hello real b', 'B shows it once');
 });
 
 async function main() {

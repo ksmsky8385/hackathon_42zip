@@ -27,6 +27,8 @@ const LOOKUPS_PER_MINUTE = 10;
 const INCOMING_LOOKUPS_PER_MINUTE = 5;
 const WAITING_RETRY = 30;
 const MAX_HISTORY = 200;
+const ACK_TIMEOUT = 5;
+const MAX_SEEN = 500;
 const SAVE_DELAY = 1;
 const FILE_KEY = /^[a-z0-9._-]+$/;
 const KINDS = ['login', 'seat', 'local'];
@@ -35,6 +37,9 @@ const TRUSTS = ['checking', 'waiting', 'match', 'claimed', 'absent', 'local', 's
 const CONTROL = '\x1e';
 const HELLO = '\x1ePINGOOSE/1 ';
 const UNMETERED = /^\x1e(PINGOOSE\/|ACK )/;
+const MSG_LINE = /^\x1eMSG ([a-z0-9]{12}) (.*)$/;
+const ACK_LINE = /^\x1eACK ([a-z0-9]{12})$/;
+const REMOTE_ID = /^[a-z0-9]{12}$/;
 const ID_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789';
 
 // Cluster seat of a host name ('C2R3S4.42gyeongsan.kr.' -> 'c2r3s4'), or null.
@@ -101,6 +106,7 @@ var ChatService = class ChatService {
         this._inflight = new Map();
         this._budget = [];
         this._sources = new Map();
+        this._acks = new Map();
         this._blocked = [];
         this._destroyed = false;
         this._load();
@@ -220,6 +226,16 @@ var ChatService = class ChatService {
         return true;
     }
 
+    // Same id as before, so a receiver that already has it only ACKs again.
+    resend(key, entryId) {
+        const conv = this._convs.get(key);
+        const entry = conv?.history.find(item => item.id === entryId && item.dir === 'out');
+        if (!entry || entry.state !== 'unconfirmed') return;
+        this._setEntry(conv, entry, 'sending');
+        conv._outbox.push(entry);
+        this._flush(conv);
+    }
+
     markRead(key) {
         const conv = this._convs.get(key);
         if (!conv?.unread) return;
@@ -279,7 +295,7 @@ var ChatService = class ChatService {
         conv = {key, kind, trust: kind === 'login' ? 'checking' : kind === 'local' ? 'local' : 'seat',
             login: null, claimedLogin: null, name: null, avatar: null, seat: null, online: false, request: false,
             unread: 0, lastActivity: Date.now(), history: [],
-            _conns: [], _outbox: [], _dialing: false, _retry: 0, _input: null, ...fields};
+            _conns: [], _outbox: [], _seen: [], _dialing: false, _retry: 0, _input: null, ...fields};
         this._convs.set(key, conv);
         return conv;
     }
@@ -437,7 +453,8 @@ var ChatService = class ChatService {
             this._attach(conv, conn);
             this._write(conn, this._hello());
             this._entry(conv, 'sys', `${conv.key} 연결됨`, conn);
-            this._flush(conv);
+            // Give a Pingoose a moment to answer so messages carry ids; chat.py gets them plain afterwards.
+            conn.greeting = this._timeout(HELLO_TIMEOUT, () => this._greeted(conn));
         });
     }
 
@@ -604,7 +621,7 @@ var ChatService = class ChatService {
     _wrap(socket, ip) {
         const conn = {id: randomId(), socket, ip, outgoing: ip === null, seat: null, conv: null,
             buffer: new Uint8Array(0), timer: 0, started: ip === null, window: 0, lines: 0, closed: false,
-            hello: null, verified: false, writes: [], writing: false, onHello: null, onLost: null};
+            hello: null, verified: false, greeting: 0, writes: [], writing: false, onHello: null, onLost: null};
         this._open.add(conn);
         return conn;
     }
@@ -690,6 +707,14 @@ var ChatService = class ChatService {
         const index = conv._conns.indexOf(conn);
         if (index >= 0) conv._conns.splice(index, 1);
         if (!this._alive(conv)) return;
+        this._clearTimer(conn.greeting);
+        // Whatever this connection was still waiting to have confirmed is now unconfirmed.
+        for (const entry of conv.history) {
+            if (entry.connId !== conn.id || !this._acks.has(entry.id)) continue;
+            this._clearTimer(this._acks.get(entry.id));
+            this._acks.delete(entry.id);
+            this._setEntry(conv, entry, 'unconfirmed');
+        }
         const wasOnline = conv.online;
         // A claim still being looked up dies with its connection.
         if (conv.kind === 'seat' && conv.trust === 'checking' && !conv._conns.some(other => other.hello))
@@ -769,6 +794,8 @@ var ChatService = class ChatService {
         }
         if (!this._usable(conn)) return true;
         if (text.startsWith(HELLO)) return this._receiveHello(conn, text);
+        if (conn.hello && MSG_LINE.test(text)) this._receiveMessage(conn, ...MSG_LINE.exec(text).slice(1));
+        else if (conn.hello && ACK_LINE.test(text)) this._receiveAck(conn, ACK_LINE.exec(text)[1]);
         if (text.startsWith(CONTROL)) return true;
         if (text.trim()) this._entry(conn.conv, 'in', text, conn);
         return true;
@@ -781,6 +808,7 @@ var ChatService = class ChatService {
         conn.hello = hello;
         // The side that was dialled answers only a hello, so chat.py never sees control lines.
         if (!conn.outgoing) this._write(conn, this._hello());
+        this._greeted(conn);
         if (conn.onHello) {
             const handler = conn.onHello;
             conn.onHello = null;
@@ -807,6 +835,36 @@ var ChatService = class ChatService {
             this._changed(conn.conv);
         });
         return true;
+    }
+
+    _greeted(conn) {
+        if (!conn.greeting) return;
+        this._clearTimer(conn.greeting);
+        conn.greeting = 0;
+        if (this._usable(conn)) this._flush(conn.conv);
+    }
+
+    // ACKed once it is in the in-memory history (not when it is on screen), duplicates included.
+    _receiveMessage(conn, remoteId, text) {
+        const conv = conn.conv;
+        if (!conv._seen.includes(remoteId)) {
+            this._remember(conv, remoteId);
+            if (text.trim()) this._entry(conv, 'in', text, conn).rid = remoteId;
+        }
+        this._write(conn, `\x1eACK ${remoteId}`);
+    }
+
+    _receiveAck(conn, id) {
+        const entry = conn.conv.history.find(item => item.dir === 'out' && item.id === id && item.connId === conn.id);
+        if (!entry || !this._acks.has(id)) return;
+        this._clearTimer(this._acks.get(id));
+        this._acks.delete(id);
+        this._setEntry(conn.conv, entry, 'sent');
+    }
+
+    _remember(conv, remoteId) {
+        conv._seen.push(remoteId);
+        if (conv._seen.length > MAX_SEEN) conv._seen.splice(0, conv._seen.length - MAX_SEEN);
     }
 
     // Seat match for this live connection: file it (and only its own entries) under the login.
@@ -840,8 +898,10 @@ var ChatService = class ChatService {
             from._conns.splice(from._conns.indexOf(conn), 1);
             conv._conns.push(conn);
             conn.conv = conv;
-            const moved = from.history.filter(entry => entry.connId === conn.id);
+            // A resend that arrived before verification may already be in the login conversation.
+            const moved = from.history.filter(entry => entry.connId === conn.id && !(entry.rid && conv._seen.includes(entry.rid)));
             from.history = from.history.filter(entry => entry.connId !== conn.id);
+            for (const entry of moved) if (entry.rid) this._remember(conv, entry.rid);
             const movedIn = moved.filter(entry => entry.dir === 'in').length;
             const unread = Math.min(from.unread, movedIn);
             from.unread -= unread;
@@ -866,7 +926,7 @@ var ChatService = class ChatService {
 
     // Login conversations only ever send over a seat-matched connection (§4.4).
     _sender(conv) {
-        const usable = conv._conns.filter(conn => !conn.closed && (conv.kind !== 'login' || conn.verified));
+        const usable = conv._conns.filter(conn => !conn.closed && !conn.greeting && (conv.kind !== 'login' || conn.verified));
         return usable.at(-1) ?? null;
     }
 
@@ -874,13 +934,25 @@ var ChatService = class ChatService {
         if (!conv._outbox.length) return;
         const conn = this._sender(conv);
         if (!conn) {
-            if (!conv._dialing) this._dial(conv);
+            if (!conv._dialing && !conv._conns.some(other => other.greeting)) this._dial(conv);
             return;
         }
         for (const entry of conv._outbox.splice(0)) {
             entry.connId = conn.id;
-            this._write(conn, entry.text);
-            this._setEntry(conv, entry, 'legacy');
+            if (!conn.hello) {
+                // chat.py: delivered as far as we can tell, never shown as a failure.
+                this._write(conn, entry.text);
+                this._setEntry(conv, entry, 'legacy');
+                continue;
+            }
+            this._write(conn, `\x1eMSG ${entry.id} ${entry.text}`);
+            this._setEntry(conv, entry, 'sending');
+            this._clearTimer(this._acks.get(entry.id));
+            this._acks.set(entry.id, this._timeout(ACK_TIMEOUT, () => {
+                this._acks.delete(entry.id);
+                // conn.conv follows the entry if the connection was moved to a login conversation.
+                if (entry.state === 'sending') this._setEntry(conn.conv, entry, 'unconfirmed');
+            }));
         }
     }
 
@@ -955,6 +1027,7 @@ var ChatService = class ChatService {
             id: entry.id, connId: typeof entry.connId === 'string' ? entry.connId : null, dir: entry.dir, text: entry.text, ts: entry.ts,
             // Nothing is in flight after a restart.
             state: entry.dir !== 'out' ? null : ['sent', 'legacy', 'unconfirmed'].includes(entry.state) ? entry.state : 'unconfirmed',
+            ...REMOTE_ID.test(entry.rid) ? {rid: entry.rid} : {},
         }));
         const str = value => typeof value === 'string' ? value : null;
         let trust = TRUSTS.includes(data.trust) ? data.trust : null;
@@ -966,6 +1039,7 @@ var ChatService = class ChatService {
             trust, seat: seatOf(data.seat), claimedLogin: trust === 'claimed' ? str(data.claimedLogin) : null,
             request: data.request === true, unread: Number.isInteger(data.unread) && data.unread > 0 ? data.unread : 0,
             lastActivity: Number.isFinite(data.lastActivity) ? data.lastActivity : history.at(-1)?.ts ?? 0, history,
+            _seen: (Array.isArray(data.seen) ? data.seen : []).filter(id => REMOTE_ID.test(id)).slice(-MAX_SEEN),
         });
         if (trust === 'match') {
             conv.login = key;
@@ -977,7 +1051,7 @@ var ChatService = class ChatService {
     _snapshot(conv) {
         const {key, kind, trust, login, claimedLogin, name, avatar, seat, request, unread, lastActivity, history} = conv;
         return ByteArray.fromString(JSON.stringify({key, kind, trust, login, claimedLogin, name, avatar, seat, request, unread,
-            lastActivity, history}));
+            lastActivity, history, seen: conv._seen}));
     }
 
     _dirty(conv) {
