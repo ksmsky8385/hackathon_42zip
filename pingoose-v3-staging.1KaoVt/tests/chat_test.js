@@ -250,6 +250,25 @@ test('transport: HELLO and ACK are not rate limited, text is', async () => {
     await until(() => client.closed, 'text burst closes');
 });
 
+test('transport: 1000-unit messages stay under 4096 bytes without broken characters', async () => {
+    const listen = port();
+    const b = plainService(listen);
+    b.start();
+    const a = plainService(listen);
+    a.open('localhost');
+    const inputs = [`a${'😀'.repeat(1000)}`, '😀'.repeat(1000), '가'.repeat(1000)];
+    for (const text of inputs) a.send('local', text);
+    await until(() => incoming(b, 'local').length === 3, 'all three received', 5000);
+    const got = incoming(b, 'local');
+    assert(got[0] === `a${'😀'.repeat(499)}`, `boundary emoji dropped whole (${got[0].length})`);
+    assert(got[1] === '😀'.repeat(500), `emoji-filled 1000 units (${got[1].length})`);
+    assert(got[2] === '가'.repeat(1000), 'Korean 1000 characters intact');
+    for (const text of [...got, ...outgoing(a, 'local').map(entry => entry.text)]) {
+        assert(!text.includes('\uFFFD') && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(text), 'no broken characters');
+        assert(ByteArray.fromString(`\x1eMSG abcdefabcdef ${text}`).length <= 4096, 'wire line within 4096 bytes');
+    }
+});
+
 test('transport: regression A <-> B', async () => {
     const listen = port();
     const b = plainService(listen);

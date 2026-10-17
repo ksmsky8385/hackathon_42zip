@@ -347,6 +347,8 @@ Entry {
 chat.open(input)          // → {key} | {error: 'invalid'}
                           //   로그인이면 즉시 {key}를 주고 trust='checking'으로 시작
 chat.send(key, text)      // → boolean. 개행은 공백으로 합침, 1000자 제한
+                          //   1000자 = UTF-16 코드 단위 1000개(JS string.length). 경계에 걸린
+                          //   반쪽 서로게이트는 버림. UI의 글자 수 표시·입력 제한도 같은 기준을 씀
 chat.resend(key, entryId) // unconfirmed 메시지를 같은 id로 재전송
 chat.markRead(key)
 chat.remove(key)          // 대화와 기록 파일 삭제

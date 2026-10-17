@@ -216,8 +216,10 @@ var ChatService = class ChatService {
 
     send(key, text) {
         const conv = this._convs.get(key);
-        // Control characters would let a message pose as a protocol line.
-        text = String(text ?? '').replace(/[\r\n]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, MAX_TEXT);
+        // Control characters would let a message pose as a protocol line. The limit counts UTF-16
+        // units (§12.3); a surrogate half left at the cut would go out as U+FFFD, so it is dropped.
+        text = String(text ?? '').replace(/[\r\n]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, MAX_TEXT)
+            .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
         if (!conv || !text) return false;
         conv.request = false;
         const entry = this._entry(conv, 'out', text, null, 'sending');
