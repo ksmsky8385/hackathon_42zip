@@ -54,6 +54,15 @@ function randomId() {
     return id;
 }
 
+// One spelling per address: IPv4-mapped IPv6 becomes IPv4, IPv6 is canonical (lowercase, compressed).
+// Keys, per-IP limits, lookup sources, IP blocks and FCrDNS all compare this form.
+function normalizeIp(value) {
+    const address = Gio.InetAddress.new_from_string(String(value ?? ''));
+    if (!address) return null;
+    const text = address.to_string();
+    return /^::ffff:([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$/.exec(text)?.[1] ?? text;
+}
+
 // Logins that could pass for another kind of key are never looked up or promoted.
 function reservedLogin(login) {
     return SEAT.test(login) || login === 'local';
@@ -66,7 +75,8 @@ function fileName(kind, key, seat) {
     if (kind === 'login') return LOGIN.test(key) && !reservedLogin(key) ? `login-${key}.json` : null;
     if (kind !== 'seat') return null;
     if (seat) return key === seat && SEAT.test(key) ? `seat-${key}.json` : null;
-    return /^[0-9.]+$/.test(key) ? `ip-${key}.json` : null;
+    // ':' becomes '-' in the file name only; the key keeps the normalised address.
+    return normalizeIp(key) === key ? `ip-${key.replace(/:/g, '-')}.json` : null;
 }
 
 function parseHello(text) {
@@ -648,8 +658,8 @@ var ChatService = class ChatService {
             try { socket.close(null); } catch (_e) { /* Already closed. */ }
             return;
         }
-        const ip = address.to_string();
-        if (this._destroyed || this._open.size >= MAX_CONNECTIONS || (this._perIp.get(ip) ?? 0) >= MAX_PER_IP) {
+        const ip = normalizeIp(address.to_string());
+        if (!ip || this._destroyed || this._open.size >= MAX_CONNECTIONS || (this._perIp.get(ip) ?? 0) >= MAX_PER_IP) {
             try { socket.close(null); } catch (_) { /* Already closed. */ }
             return;
         }
@@ -657,7 +667,7 @@ var ChatService = class ChatService {
         const conn = this._wrap(socket, ip);
         // The first line must arrive soon, even while the seat lookup below is pending.
         this._arm(conn, FIRST_LINE_TIMEOUT);
-        if (address.get_is_loopback()) {
+        if (Gio.InetAddress.new_from_string(ip).get_is_loopback()) {
             conn.seat = 'local';
             this._admit(conn);
             return;
@@ -672,7 +682,7 @@ var ChatService = class ChatService {
             }
             this._dns.forward(`${seat}.${DOMAIN}`, addresses => {
                 if (this._destroyed || conn.closed) return;
-                if (addresses.includes(ip)) conn.seat = seat;
+                if (addresses.map(normalizeIp).includes(ip)) conn.seat = seat;
                 this._admit(conn);
             });
         });

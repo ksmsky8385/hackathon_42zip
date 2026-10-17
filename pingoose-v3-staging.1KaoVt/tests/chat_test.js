@@ -126,6 +126,31 @@ function pingooseServer(listen, login, {onHello = null, onMessage = null} = {}) 
     return server;
 }
 
+// A real server-side connection whose remote address claims to be `ip`, for address normalisation.
+function spoofedPair() {
+    return new Promise((resolve, reject) => {
+        const listen = port();
+        const service = new Gio.SocketService();
+        service.add_inet_port(listen, null);
+        later(() => { service.stop(); service.close(); });
+        let client = null, server = null;
+        const done = () => client && server && resolve({client, accept: (chat, ip) => chat._accept({
+            get_remote_address: () => new Gio.InetSocketAddress({address: Gio.InetAddress.new_from_string(ip), port: 40000}),
+            get_input_stream: () => server.get_input_stream(),
+            get_output_stream: () => server.get_output_stream(),
+            close: cancellable => server.close(cancellable),
+        })});
+        service.connect('incoming', (_service, socket) => {
+            server = socket;
+            later(() => { try { socket.close(null); } catch (_) { /* Closed. */ } });
+            done();
+            return true;
+        });
+        service.start();
+        rawClient(listen).then(peer => { client = peer; done(); }, reject);
+    });
+}
+
 function service(options) {
     const chat = new Chat.ChatService(options);
     later(() => chat.destroy());
@@ -527,6 +552,57 @@ test('verify 9: seatOf', async () => {
     assert(Chat.seatOf('c2r3s4.42gyeongsan.kr.evil') === null, 'suffix trick');
     assert(Chat.seatOf('x.c2r3s4.42gyeongsan.kr') === null, 'prefix trick');
     assert(Chat.seatOf(null) === null && Chat.seatOf('') === null, 'empty');
+});
+
+test('ip: normalizeIp', async () => {
+    assert(Chat.normalizeIp('::ffff:10.12.3.4') === '10.12.3.4', 'v4-mapped');
+    assert(Chat.normalizeIp('::FFFF:0A0C:0304') === '10.12.3.4', 'v4-mapped in hex');
+    assert(Chat.normalizeIp('2001:DB8:0:0:0:0:0:1') === '2001:db8::1' && Chat.normalizeIp('2001:db8::0001') === '2001:db8::1', 'v6 canonical');
+    assert(Chat.normalizeIp('::ffff:127.0.0.1') === '127.0.0.1' && Chat.normalizeIp('10.12.3.4') === '10.12.3.4', 'v4 unchanged');
+    assert(Chat.normalizeIp('garbage') === null && Chat.normalizeIp(null) === null, 'invalid');
+});
+
+test('ip: ::ffff:10.12.3.4 and 10.12.3.4 share one key and one per-IP limit', async () => {
+    const f = fixture();
+    const pairs = [await spoofedPair(), await spoofedPair(), await spoofedPair()];
+    pairs[0].accept(f.chat, '::ffff:10.12.3.4');
+    pairs[1].accept(f.chat, '10.12.3.4');
+    pairs[2].accept(f.chat, '::FFFF:0A0C:0304');
+    pairs[0].client.send('one\n');
+    pairs[1].client.send('two\n');
+    await until(() => incoming(f.chat, '10.12.3.4').length === 2, 'both under the IPv4 key');
+    await until(() => pairs[2].client.closed, 'third counted against the same IP');
+    assert(!f.chat.conversations.some(conv => conv.key.includes(':')), 'no mapped key');
+});
+
+test('ip: FCrDNS and loopback compare normalised addresses', async () => {
+    const f = fixture();
+    f.reverse = ip => ip === '10.12.3.4' ? SEAT_HOST('c2r3s4') : null;
+    f.forward = () => ['::ffff:10.12.3.4'];
+    const seat = await spoofedPair();
+    seat.accept(f.chat, '::ffff:10.12.3.4');
+    seat.client.send('from the seat\n');
+    await until(() => incoming(f.chat, 'c2r3s4').includes('from the seat'), 'seat recognised through the mapped forward record');
+    const local = await spoofedPair();
+    local.accept(f.chat, '::ffff:127.0.0.1');
+    local.client.send('from here\n');
+    await until(() => incoming(f.chat, 'local').includes('from here'), 'mapped loopback is local');
+});
+
+test('ip: IPv6 spellings share a key and IPv6 conversations survive a restart', async () => {
+    const dir = tempDir();
+    const f = fixture({stateDir: dir});
+    const first = await spoofedPair();
+    first.accept(f.chat, '2001:DB8:0:0::1');
+    first.client.send('upper\n');
+    const second = await spoofedPair();
+    second.accept(f.chat, '2001:db8::0001');
+    second.client.send('lower\n');
+    await until(() => incoming(f.chat, '2001:db8::1').length === 2, 'one canonical key');
+    f.chat.destroy();
+    assert(GLib.file_test(`${dir}/ip-2001-db8--1.json`, GLib.FileTest.EXISTS), 'saved with ":" -> "-" in the file name only');
+    const again = fixture({listen: false, stateDir: dir});
+    assert(incoming(again.chat, '2001:db8::1').join('|') === 'upper|lower', 'restored under the original key');
 });
 
 test('open: input validation and kinds', async () => {
