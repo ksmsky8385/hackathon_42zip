@@ -75,7 +75,8 @@ trap 'rm -rf -- "$build"' EXIT
         --extra-source=flash.js \
         --extra-source=profileParser.js \
         --extra-source=agendaService.js \
-        --extra-source=logtimeService.js .
+        --extra-source=logtimeService.js \
+        --extra-source=slotsService.js .
 )
 # Install the locally built package directly; the GNOME CLI can fail copying
 # across the desktop's home/USB filesystem boundary after removing the old copy.
