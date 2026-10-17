@@ -1090,6 +1090,25 @@ test('ack: two ChatServices confirm end to end', async () => {
     assert(incoming(b.chat, 'local').join('|') === 'hello real b', 'B shows it once');
 });
 
+test('block: a blocked conversation is hidden and never dialled', async () => {
+    const f = fixture();
+    f.seats.b = 'c2r3s4';
+    f.reverse[LAN] = SEAT_HOST('c2r3s4');
+    f.forward[SEAT_HOST('c2r3s4')] = [LAN];
+    const client = await lanClient(f.port);
+    client.send(`${hello('b')}hi\n`);
+    await until(() => f.chat.conversation('b')?.trust === 'match', 'match');
+    f.chat.block('b');
+    assert(f.chat.conversation('b') === null, 'conversation(key) hides it');
+    const calls = f.calls.length;
+    f.chat.open('b');
+    assert(!f.chat.send('b', 'should not go out'), 'send refused');
+    await sleep(300);
+    assert(f.calls.length === calls && f.chat.conversation('b') === null, 'no lookup, still hidden');
+    f.chat.unblock(f.chat.blocked[0].id);
+    assert(f.chat.conversation('b')?.history.length, 'back after unblock with its history');
+});
+
 const DAY = 24 * 3600 * 1000;
 
 test('block: seat/IP blocks expire after LIMITS.blockTtl, login blocks stay', async () => {

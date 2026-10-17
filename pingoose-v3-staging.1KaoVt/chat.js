@@ -222,8 +222,10 @@ var ChatService = class ChatService {
             .sort((a, b) => b.lastActivity - a.lastActivity);
     }
 
+    // Blocked conversations are hidden like in the list; unblock() brings them back.
     conversation(key) {
-        return this._convs.get(key) ?? null;
+        const conv = this._convs.get(key);
+        return conv && !this._isBlocked(conv) ? conv : null;
     }
 
     // --- §12.3 commands -------------------------------------------------------------------------
@@ -254,7 +256,7 @@ var ChatService = class ChatService {
         // units (§12.3); a surrogate half left at the cut would go out as U+FFFD, so it is dropped.
         text = String(text ?? '').replace(/[\r\n]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, MAX_TEXT)
             .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
-        if (!conv || !text) return false;
+        if (!conv || !text || this._isBlocked(conv)) return false;
         conv.request = false;
         const entry = this._entry(conv, 'out', text, null, 'sending');
         conv._outbox.push(entry);
@@ -465,7 +467,7 @@ var ChatService = class ChatService {
     // --- internals: dialing and the send gate (§4.4) --------------------------------------------
 
     _dial(conv) {
-        if (this._destroyed || conv._dialing) return;
+        if (this._destroyed || conv._dialing || this._isBlocked(conv)) return;
         if (conv.kind === 'login') {
             if (!this._waitForSlot(conv)) this._gate(conv);
             return;
