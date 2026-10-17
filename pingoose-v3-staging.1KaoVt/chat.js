@@ -179,8 +179,8 @@ var ChatService = class ChatService {
     lookupResult(message) {
         if (this._destroyed || message?.type !== 'chat-user' || typeof message.login !== 'string') return;
         const login = message.login;
-        const pending = this._inflight.get(login);
-        if (!pending) return;
+        if (!LOGIN.test(login)) return;
+        // Cached even when it arrives after the 5s timeout: the helper is slow, not wrong.
         const now = this._now();
         let result;
         if (message.error) {

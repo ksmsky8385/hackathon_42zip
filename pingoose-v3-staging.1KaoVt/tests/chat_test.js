@@ -784,6 +784,18 @@ test('open: an unknown login with history keeps its conversation', async () => {
     assert(incoming(f.chat, 'gone').includes('old talk'), 'history kept');
 });
 
+test('lookup: a reply arriving after the 5s timeout is still cached', async () => {
+    const f = fixture({listen: false});
+    f.manual = true;
+    f.seats.b = null;
+    f.chat.open('b');
+    await until(() => f.chat.conversation('b')?.trust === 'waiting', 'timed out', 7000);
+    f.answer(f.pending.shift());
+    f.chat.send('b', 'x');
+    await until(() => f.chat.conversation('b').trust === 'absent', 'cached reply used');
+    assert(f.calls.length === 1, `no second request: ${f.calls.length}`);
+});
+
 test('lookup: concurrent requests are merged and successes cached for 60s', async () => {
     const f = fixture({listen: false});
     f.manual = true;
