@@ -970,17 +970,12 @@ var ChatService = class ChatService {
     _verify(conn, result) {
         const from = conn.conv;
         if (this._rules().some(rule => rule.kind === 'login' && rule.value === result.login)) {
-            // Drop what this connection said before it was recognised, too.
+            // What it said before it was recognised is already on screen; there is no signal to
+            // take entries back, so they stay (marked read) and the connection is dropped.
             const own = from.history.filter(entry => entry.connId === conn.id && entry.dir === 'in').length;
-            from.history = from.history.filter(entry => entry.connId !== conn.id);
             from.unread -= Math.min(from.unread, own);
             this._drop(conn);
-            if (!from.history.length && !from._conns.length && from.kind !== 'login') {
-                this._discard(from);
-                this.emit('conversation-removed', from.key);
-            } else {
-                this._changed(from);
-            }
+            this._changed(from);
             return;
         }
         conn.verified = true;

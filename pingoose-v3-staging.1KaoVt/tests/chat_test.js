@@ -1156,6 +1156,25 @@ test('block: a blocked conversation is hidden and never dialled', async () => {
     assert(f.chat.conversation('b')?.history.length, 'back after unblock with its history');
 });
 
+test('block: a blocked login\'s earlier lines stay in place, read, without a silent rewrite', async () => {
+    const f = fixture();
+    f.manual = true;
+    f.seats.b = 'c2r3s4';
+    f.reverse[LAN] = SEAT_HOST('c2r3s4');
+    f.forward[SEAT_HOST('c2r3s4')] = [LAN];
+    f.chat.open('b');
+    f.chat.block('b');
+    const client = await lanClient(f.port);
+    client.send(`${hello('b')}let me in\n`);
+    await until(() => incoming(f.chat, 'c2r3s4').includes('let me in') && f.pending.length, 'shown on the seat while checking');
+    const shown = history(f.chat, 'c2r3s4').length;
+    f.answer(f.pending.shift());
+    await until(() => client.closed, 'blocked login dropped once recognised');
+    assert(incoming(f.chat, 'c2r3s4').includes('let me in') && history(f.chat, 'c2r3s4').length >= shown,
+        'what the UI already shows is not removed behind its back');
+    assert(f.chat.conversation('c2r3s4').unread === 0 && f.chat.unread === 0, 'marked read');
+});
+
 const DAY = 24 * 3600 * 1000;
 
 test('block: seat/IP blocks expire after LIMITS.blockTtl, login blocks stay', async () => {
