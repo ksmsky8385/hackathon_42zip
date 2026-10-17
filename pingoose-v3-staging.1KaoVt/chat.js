@@ -859,6 +859,8 @@ var ChatService = class ChatService {
         if (!conn.hello && (text.startsWith(MSG) || text.startsWith(ACK))) return false;
         if (!this._usable(conn)) return true;
         if (text.startsWith(HELLO)) return this._receiveHello(conn, text);
+        // Until the gate verifies it, whoever answered at that seat may not speak as the login.
+        if (conn.conv.kind === 'login' && !conn.verified) return true;
         if (conn.hello && MSG_LINE.test(text)) this._receiveMessage(conn, ...MSG_LINE.exec(text).slice(1));
         else if (conn.hello && ACK_LINE.test(text)) this._receiveAck(conn, ACK_LINE.exec(text)[1]);
         if (text.startsWith(CONTROL)) return true;

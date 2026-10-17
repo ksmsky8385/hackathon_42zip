@@ -868,6 +868,27 @@ test('history: file names carry the conversation kind; old unprefixed files are 
         outgoing(again.chat, 'local').length === 1, 'restored from prefixed files');
 });
 
+test('verify 10: lines from the gate\'s unverified connection never land in the login conversation', async () => {
+    const cPort = port();
+    let f = null;
+    const c = pingooseServer(cPort, 'b', {onHello: peer => {
+        peer.send('plain pretending to be b\n');
+        f.now += 61000;               // Stale lookup: B is somewhere else by now.
+        f.seats.b = 'c7r7s7';
+        peer.send(hello('b'));
+        peer.send('\x1eMSG abcdefabcdef msg pretending to be b\n');
+    }});
+    f = fixture({listen: false, peerPort: cPort});
+    f.seats.b = 'c2r3s4';
+    f.forward[SEAT_HOST('c2r3s4')] = ['127.0.0.1'];
+    f.chat.open('b');
+    await until(() => f.calls.length === 2, 'stale lookup refreshed');
+    await sleep(300);
+    assert(!incoming(f.chat, 'b').length, `nothing shown as b: ${incoming(f.chat, 'b')}`);
+    assert(!c.saw('ACK'), 'no ACK for an unverified connection');
+    assert(!f.events.some(([signal, key]) => signal === 'notify' && key === 'b'), 'no banner as b');
+});
+
 test('verify 11: reserved logins (seat-shaped, local) stay claimed, connected and unlooked-up', async () => {
     const f = fixture();
     f.seats.c2r3s4 = 'c2r3s4';
