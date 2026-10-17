@@ -182,7 +182,7 @@ class Pingoose {
         this._auth = null;
         this._loggedOut = false;
         this._userId = '253333';
-        this._seenIds = new Set();
+        this._knownEvaluations = new Map();
 
         // HTTP Session
         this._session = new Soup.Session({timeout: 10, ssl_strict: true, user_agent: 'Pingoose/4'});
@@ -429,11 +429,29 @@ class Pingoose {
             if (code === 200 && Array.isArray(data)) {
                 for (const item of data) {
                     const id = String(item.id);
-                    if (!this._seenIds.has(id)) {
-                        this._seenIds.add(id);
-                        const proj = item.project_name || '평가';
-                        const time = formatLocalTime(item.begin_at);
-                        this._addNotification(`새 평가: ${proj} (${time})`);
+                    const proj = item.project_name || '평가';
+                    const time = formatLocalTime(item.begin_at);
+                    const currentUser = typeof item.user === 'string' && item.user.trim() ? item.user.trim() : null;
+
+                    const prev = this._knownEvaluations.get(id);
+
+                    if (!prev) {
+                        // 1. 완전히 새로 감지된 평가 예약
+                        this._knownEvaluations.set(id, { user: currentUser, begin_at: item.begin_at });
+                        const userSuffix = currentUser ? ` · 상대: ${currentUser}` : '';
+                        this._addNotification(`새 평가 예약: ${proj} (${time})${userSuffix}`);
+                    } else {
+                        // 2. 데이터 갱신 감지!
+                        // 2-1) 상대방 이름이 새로 공개되었을 때 (15분 전 매칭 완료!)
+                        if (!prev.user && currentUser) {
+                            prev.user = currentUser;
+                            this._addNotification(`[15분 전] 평가 매칭: ${proj} (${time}) · 상대: ${currentUser}님`);
+                        }
+                        // 2-2) 평가 시작 시간이 변경되었을 때
+                        if (prev.begin_at !== item.begin_at) {
+                            prev.begin_at = item.begin_at;
+                            this._addNotification(`[시간 변경] ${proj} (${time})`);
+                        }
                     }
                 }
             }
@@ -474,7 +492,7 @@ class Pingoose {
         this._loggedOut = true;
         this._auth = null;
         this._notifications = [];
-        this._seenIds.clear();
+        this._knownEvaluations.clear();
 
         // 1. 모든 경로의 세션 / 토큰 / 쿠키 파일 완전 삭제!
         const deleteFiles = [
