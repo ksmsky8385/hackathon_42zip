@@ -116,7 +116,7 @@
 .pingoose-toolbar { padding: 2px 12px 0; spacing: 0; }
 .pingoose-list-container, .pingoose-scroll-container { padding-left: 24px; padding-right: 0; }
 
-.pingoose-profile-header { padding-right: 0px; }
+.pingoose-profile-header { padding-right: 24px; }
 .pingoose-profile-login { font-size: 0.95em; }
 
-.pingoose-profile-container { padding-top: 14px; }
+.pingoose-profile-container { padding-top: 0; }
