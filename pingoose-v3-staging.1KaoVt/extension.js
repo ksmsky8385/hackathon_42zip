@@ -6,6 +6,7 @@ const PopupMenu = imports.ui.popupMenu;
 const Me = imports.misc.extensionUtils.getCurrentExtension();
 const {FlashManager} = Me.imports.flash;
 const {SlotsService} = Me.imports.slotsService;
+const {SystemSessionHook} = Me.imports.systemSessionHook;
 const ByteArray = imports.byteArray;
 
 const STATUS = Object.fromEntries([

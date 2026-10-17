@@ -5,7 +5,10 @@
  */
 
 const {GLib, Gio} = imports.gi;
-const EndSessionDialog = imports.ui.endSessionDialog;
+let EndSessionDialog = null;
+try {
+    EndSessionDialog = imports.ui.endSessionDialog;
+} catch (_) {}
 
 var SystemSessionHook = class SystemSessionHook {
     constructor(slotsService) {
