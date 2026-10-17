@@ -4,6 +4,7 @@ const MessageTray = imports.ui.messageTray;
 const PanelMenu = imports.ui.panelMenu;
 const PopupMenu = imports.ui.popupMenu;
 const Me = imports.misc.extensionUtils.getCurrentExtension();
+const {FlashManager} = Me.imports.flash;
 const ByteArray = imports.byteArray;
 
 const STATUS = Object.fromEntries([
@@ -290,11 +291,9 @@ const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMen
 
 class Pingoose {
     enable() {
-        this._flashActors = [];
-        this._flashTimer = 0;
-        this._lastFlash = -Infinity;
         this._settings = imports.misc.extensionUtils.getSettings();
         this._notificationSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.notifications'});
+        this._flashManager = new FlashManager(this._settings);
         this._indicator = new Indicator();
         this._indicator.onLogin = () => this._send('login');
         this._indicator.onCountChanged = () => this._updatePanelLabel();
@@ -617,59 +616,11 @@ class Pingoose {
     }
 
     _flashScreen(remaining = null) {
-        if (!this._indicator || this._flashActors.length || this._flashTimer || Main.sessionMode.isLocked ||
-            !St.Settings.get().enable_animations ||
-            !this._notificationSettings.get_boolean('show-banners'))
-            return;
-        const count = remaining === null ? this._settings.get_int('flash-count') : remaining;
-        if (count === 0)
-            return;
-        const now = GLib.get_monotonic_time();
-        // Coalesce bursts: never turn a stream of notifications into a strobe.
-        if (now - this._lastFlash < 1_000_000)
-            return;
-        this._lastFlash = now;
-        this._flashActors = Main.layoutManager.monitors.map(monitor => new St.Widget({
-            style_class: 'pingoose-flash', reactive: false, can_focus: false,
-            visible: true, opacity: 0,
-            x: monitor.x, y: monitor.y, width: monitor.width, height: monitor.height,
-        }));
-        for (const frame of this._flashActors) {
-            Main.uiGroup.add_child(frame);
-            frame.ease({
-                opacity: 160, duration: 120, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-                onComplete: () => frame.ease({
-                    opacity: 0, duration: 380, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-                    onComplete: () => {
-                        this._flashActors = this._flashActors.filter(actor => actor !== frame);
-                        frame.destroy();
-                        // Wait for every monitor; only one repeat timer may exist.
-                        if (!this._flashActors.length && count > 1) {
-                            const delay = Math.max(1, Math.ceil(
-                                (1_000_000 - (GLib.get_monotonic_time() - this._lastFlash)) / 1000));
-                            this._flashTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
-                                this._flashTimer = 0;
-                                this._flashScreen(count - 1);
-                                return GLib.SOURCE_REMOVE;
-                            });
-                        }
-                    },
-                }),
-            });
-        }
+        this._flashManager.flash(remaining);
     }
 
     _clearFlash() {
-        if (this._flashTimer) {
-            GLib.source_remove(this._flashTimer);
-            this._flashTimer = 0;
-        }
-        const actors = this._flashActors || [];
-        this._flashActors = [];
-        for (const actor of actors) {
-            actor.remove_all_transitions();
-            actor.destroy();
-        }
+        this._flashManager.clear();
     }
 
     _renderEvaluations() {
