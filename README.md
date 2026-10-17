@@ -41,11 +41,12 @@ src/
     visibility.js              영역 표시와 높이, 탑바 카운트
     chatPanel.js               좌측 채팅 패널
   services/
-    chat.js                    좌석 TCP 통신·차단 규칙
+    chat.js                    좌석 TCP 채팅·파일 전송·차단 규칙
     slotsService.js            WebKit 세션 기반 슬롯 API
     systemSessionHook.js       PC 로그아웃 시 열린 슬롯 확인
   worker/
     webview.js                 별도 GTK/WebKit 프로세스, 인증·폴링·캐시
+    fileChooser.js             별도 GTK 파일 선택·저장 창
     profile.js                 DOM 프로필 및 학습시간 파싱
     token_refresher.py          인증 갱신 보조
   models/evaluations.js         평가·아젠다 데이터 정규화 및 상태 모델
@@ -65,7 +66,11 @@ src/
 - General: 색상 모드, 화면 점등. Appearance: 각 영역 표시 여부.
 - Cluster Chat: 송수신 활성화, 좌석(`c2r3s4`)·라인(`c2r3`)·클러스터(`c2`) 단위 차단.
 - 채팅은 캠퍼스 좌석 PC 간 TCP 연결을 사용합니다. 계정 인증 기반 메신저가 아니며 상대 PC에서도 호환 수신 기능이 실행 중이어야 합니다.
-- Intra 로그아웃 시 대화·입력·연결을 정리합니다. 차단 규칙은 설정에 보존합니다.
+- 연결된 채팅의 첨부 버튼으로 **파일당 최대 10 MiB**를 전송합니다. 상대가 **Receive…**로 저장 위치를 선택해야 전송하며, **Decline / Cancel**로 거절·취소할 수 있습니다. 양쪽 PC 모두 파일 전송을 지원하는 버전이어야 합니다.
+- 파일은 기존 TCP 연결에서 작은 청크로 전송하고 SHA-256과 크기를 검증합니다. 저장은 사용자 전용 권한으로 새 파일만 생성하며, 기존 파일·심볼릭 링크는 덮어쓰지 않고 자동 실행하지 않습니다. 실패·취소 시 생성한 미완성 파일을 삭제합니다.
+- 좌석당 전송 1개, 전체 4개까지 허용합니다. 승인 대기는 2분, 전송 중 무응답은 30초 후 취소합니다. 폴더·다중 선택·이어받기는 지원하지 않습니다. 강제 종료나 정리 오류 시 미완성 파일이 남을 수 있습니다.
+- **채팅과 파일은 암호화되지 않으며 상대 계정 인증도 없습니다.** 좌석 주소는 사용자 신원을 보장하지 않으므로 민감한 파일을 보내지 마세요. 구버전 상대는 요청을 텍스트로 표시할 수 있으며, 승인 응답 없이는 파일 본문을 전송하지 않습니다.
+- Intra 로그아웃·채팅 비활성화·차단·대화 종료 시 진행 중인 전송과 파일 선택 창 결과도 무효화합니다. 로그아웃 시 대화·입력·연결을 정리하며, 차단 규칙은 설정에 보존합니다.
 - 설정은 GSettings, 로그인 및 조회 상태는 사용자 전용 데이터/상태 디렉토리에 저장됩니다. 소스나 배포 ZIP에 인증 데이터를 넣지 마세요.
 
 ## 검증 및 배포
@@ -75,7 +80,8 @@ src/
 ```sh
 for test in src/tests/*-*.cjs; do node "$test" || exit; done
 gjs src/tests/chat-loopback.js
+gjs src/tests/chat-files.js
 src/scripts/package.sh /tmp/pingoose-release
 ```
 
-Node 검증은 GNOME UI 일부를 모의 환경에서 검사합니다. GJS 채팅 검증은 로컬 주소로만 연결합니다. 실제 Shell 화면 배치와 다른 PC 사이 통신은 별도로 확인해야 합니다. 패키징 결과에는 `ui`, `services`, `worker`, `models`, `assets`와 GNOME 기본 파일만 포함됩니다.
+Node 검증은 GNOME UI 일부를 모의 환경에서 검사합니다. GJS 채팅·파일 검증은 로컬 주소와 임시 파일만 사용하며 바이너리 무결성, 수신 승인, 크기 제한, 덮어쓰기 방지, 취소·차단·로그아웃 정리를 검사합니다. 실제 Shell 화면 배치와 다른 PC 사이 통신은 별도로 확인해야 합니다. 패키징 결과에는 `ui`, `services`, `worker`, `models`, `assets`와 GNOME 기본 파일만 포함됩니다.

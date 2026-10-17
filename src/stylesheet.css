@@ -183,6 +183,9 @@
 .pingoose-chat-entry-error { border: 1px solid #ff6464; }
 .pingoose-chat-send { min-width: 16px; padding: 0 12px; border-radius: 10px; background-color: #2f7f74; color: white; font-weight: bold; }
 .pingoose-chat-send:hover, .pingoose-chat-send:focus { background-color: #3a9a8c; }
+.pingoose-chat-send:insensitive { background-color: rgba(127,127,127,0.2); color: #8a929a; }
+.pingoose-chat-file-action { padding: 5px 9px; border-radius: 8px; background-color: rgba(127,127,127,0.22); }
+.pingoose-chat-file-action:hover, .pingoose-chat-file-action:focus { background-color: rgba(127,127,127,0.4); }
 .pingoose-person-seat-row { spacing: 8px; }
 .pingoose-chat-seat-button { padding: 1px 8px; border-radius: 8px; font-size: 0.8em; font-weight: bold; color: #85d6cb; background-color: rgba(133,214,203,0.14); }
 .pingoose-chat-seat-button:hover, .pingoose-chat-seat-button:focus { background-color: rgba(133,214,203,0.3); }

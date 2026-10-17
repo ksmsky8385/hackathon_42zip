@@ -1,5 +1,5 @@
 // Chat UI adapted from origin/deeeev-gangjeon; displayed beside the main menu.
-const {Clutter, GLib, Pango, St} = imports.gi;
+const {Clutter, Gio, GLib, Pango, St} = imports.gi;
 const Main = imports.ui.main;
 const PopupMenu = imports.ui.popupMenu;
 const Me = imports.misc.extensionUtils.getCurrentExtension();
@@ -50,6 +50,7 @@ var ChatPanel = class ChatPanel {
         this._chatUi.toggle.label = count ? `Cluster Chat · ${count > 5 ? '5+' : count}` : 'Cluster Chat';
     }
     reset() {
+        this._stopFileChooser();
         this._expanded = false;
         this._chatUi.entry.text = '';
         this._chatUi.peerEntry.text = '';
@@ -60,6 +61,7 @@ var ChatPanel = class ChatPanel {
         this._chat.connect('server-state', () => this._renderChatStatus());
         this._chat.connect('peer-changed', () => { this._renderChatChips(); this._updatePanelLabel(); });
         this._chat.connect('message', (_chat, key, entry) => this._chatMessage(key, entry));
+        this._chat.connect('file-changed', (_chat, _key, id) => this._updateFileEntry(id));
         this._chatActive = null;
         this._renderChatStatus();
         this._renderChat();
@@ -67,6 +69,7 @@ var ChatPanel = class ChatPanel {
         this.sync();
     }
     destroy() {
+        this._stopFileChooser();
         this._settings.disconnect(this._settingsSignal);
         this._chat.destroy();
         this._chatUi = null;
@@ -76,7 +79,7 @@ var ChatPanel = class ChatPanel {
         const center = Clutter.ActorAlign.CENTER;
         this._chat = new Chat.ChatService(Chat.PORT, this._blocked);
         this._chatActive = null;
-        const ui = this._chatUi = {stick: true};
+        const ui = this._chatUi = {stick: true, files: new Map()};
         const root = new St.BoxLayout({vertical: true, reactive: true, visible: false,
             y_align: Clutter.ActorAlign.START, style_class: 'pingoose-chat pingoose-chat-panel'});
         ui.root = root;
@@ -174,6 +177,10 @@ var ChatPanel = class ChatPanel {
         ui.entry.clutter_text.max_length = 1000;
         ui.send = new St.Button({can_focus: true, accessible_name: 'Send', style_class: 'pingoose-chat-send'});
         ui.send.set_child(new St.Icon({icon_name: 'mail-send-symbolic', icon_size: 16}));
+        ui.attach = new St.Button({can_focus: true, accessible_name: 'Send a file (up to 10 MiB)', style_class: 'pingoose-chat-send'});
+        ui.attach.set_child(new St.Icon({icon_name: 'mail-attachment-symbolic', icon_size: 16}));
+        ui.attach.connect('clicked', () => this._chooseChatFile());
+        inputRow.add_child(ui.attach);
         inputRow.add_child(ui.entry);
         inputRow.add_child(ui.send);
         root.add_child(inputRow);
@@ -186,6 +193,7 @@ var ChatPanel = class ChatPanel {
         this._chat.connect('server-state', () => this._renderChatStatus());
         this._chat.connect('peer-changed', () => { this._renderChatChips(); this._updatePanelLabel(); });
         this._chat.connect('message', (_chat, key, entry) => this._chatMessage(key, entry));
+        this._chat.connect('file-changed', (_chat, _key, id) => this._updateFileEntry(id));
         indicator.menu.connect('open-state-changed', (_menu, open) => {
             this.sync();
             if (!open || !this._chat || !this._expanded) return;
@@ -194,6 +202,84 @@ var ChatPanel = class ChatPanel {
         });
         this._renderChatStatus();
         this._renderChat();
+    }
+
+    _stopFileChooser() {
+        const process = this._fileChooser;
+        this._fileChooser = null;
+        if (process) {
+            try { process.force_exit(); } catch (_) { /* Already closed. */ }
+        }
+    }
+
+    _chooseChatFile(transfer = null) {
+        if (this._fileChooser || this._indicator.loginOnly) return;
+        const chat = this._chat;
+        const peer = transfer?.peer ?? chat.peer(this._chatActive);
+        if (!peer) return;
+        try {
+            // GTK stays outside the Shell process, just like the Intra WebKit worker.
+            const process = Gio.Subprocess.new(['/usr/bin/gjs', `${Me.path}/worker/fileChooser.js`,
+                transfer ? 'save' : 'open', transfer?.name ?? ''], Gio.SubprocessFlags.STDOUT_PIPE);
+            this._fileChooser = process;
+            this._indicator.menu.close();
+            process.communicate_utf8_async(null, null, (child, result) => {
+                let output, error = null;
+                try {
+                    [, output] = child.communicate_utf8_finish(result);
+                    if (!child.get_successful()) throw new Error('Unable to open the file chooser.');
+                } catch (e) { error = e; }
+                if (this._fileChooser !== child) return;
+                this._fileChooser = null;
+                if (!this._chatUi || this._chat !== chat || chat.peer(peer.key) !== peer || this._indicator.loginOnly) return;
+                try {
+                    if (error) throw error;
+                    const path = JSON.parse(output);
+                    if (path === null) return;
+                    const pending = transfer ? chat.acceptFile(transfer.id, path) : chat.sendFile(peer.key, path);
+                    pending.catch(e => {
+                        if (this._chatUi && this._chat === chat) Main.notify('Cluster Chat · File transfer', e.message);
+                    });
+                } catch (e) { Main.notify('Cluster Chat · File transfer', e.message); }
+            });
+        } catch (error) { Main.notify('Cluster Chat · File transfer', error.message); }
+    }
+
+    _appendFileEntry(bubble, transfer) {
+        bubble.add_child(wrapLabel(new St.Label({text: `${transfer.name} · ${GLib.format_size(transfer.size)}`,
+            style_class: 'pingoose-chat-text'})));
+        const status = wrapLabel(new St.Label({style_class: 'pingoose-chat-text'}));
+        bubble.add_child(status);
+        const actions = new St.BoxLayout({style_class: 'pingoose-chat-input-row'});
+        const receive = new St.Button({label: 'Receive…', can_focus: true,
+            accessible_name: `Receive ${transfer.name}`, style_class: 'pingoose-chat-file-action'});
+        const cancel = new St.Button({can_focus: true, style_class: 'pingoose-chat-file-action'});
+        receive.connect('clicked', () => this._chooseChatFile(transfer));
+        cancel.connect('clicked', () => this._chat.cancelFile(transfer.id));
+        actions.add_child(receive);
+        actions.add_child(cancel);
+        bubble.add_child(actions);
+        this._chatUi.files.set(transfer.id, {transfer, status, receive, cancel, actions});
+        this._updateFileEntry(transfer.id);
+    }
+
+    _updateFileEntry(id) {
+        const widgets = this._chatUi?.files.get(id);
+        if (!widgets) return;
+        const {transfer, status, receive, cancel, actions} = widgets;
+        const offered = transfer.state === 'offered';
+        const active = ['preparing', 'offered', 'saving', 'sending', 'receiving', 'confirming'].includes(transfer.state);
+        receive.visible = offered && transfer.dir === 'in';
+        cancel.visible = actions.visible = active;
+        cancel.label = receive.visible ? 'Decline' : 'Cancel';
+        const percent = transfer.size ? Math.floor(transfer.done * 100 / transfer.size) : 100;
+        const labels = {
+            preparing: 'Preparing…', offered: transfer.dir === 'in' ? 'Accept to choose where to save.' : 'Waiting for acceptance…',
+            saving: 'Preparing save location…', sending: `Sending · ${percent}%`, receiving: `Receiving · ${percent}%`,
+            confirming: 'Sent · waiting for confirmation…', complete: transfer.dir === 'in' ? `Saved: ${transfer.path}` : 'File sent',
+            rejected: 'Declined', cancelled: 'Cancelled', failed: 'Transfer failed',
+        };
+        status.text = transfer.error ? `${labels[transfer.state]} · ${transfer.error}` : labels[transfer.state];
     }
 
     _renderChatStatus() {
@@ -237,6 +323,10 @@ var ChatPanel = class ChatPanel {
             chip.add_child(close);
             ui.chips.add_child(chip);
         }
+        if (ui.attach) {
+            const connected = !!this._chat.peer(this._chatActive)?.connections.length;
+            ui.attach.reactive = ui.attach.can_focus = connected;
+        }
         this._syncChipOverflow();
     }
 
@@ -258,6 +348,7 @@ var ChatPanel = class ChatPanel {
         const ui = this._chatUi;
         this._renderChatChips();
         ui.log.destroy_all_children();
+        ui.files.clear();
         ui.placeholder = null;
         ui.stick = true;
         const peer = this._chatActive ? this._chat.peer(this._chatActive) : null;
@@ -287,7 +378,8 @@ var ChatPanel = class ChatPanel {
         const bubble = new St.BoxLayout({vertical: true, x_expand: true, x_align: align,
             style_class: `pingoose-chat-bubble pingoose-chat-bubble-${out ? 'out' : 'in'}`});
         // Plain text only: peer input must never be parsed as Pango markup.
-        bubble.add_child(wrapLabel(new St.Label({text: entry.text, style_class: 'pingoose-chat-text'})));
+        if (entry.file) this._appendFileEntry(bubble, entry.file);
+        else bubble.add_child(wrapLabel(new St.Label({text: entry.text, style_class: 'pingoose-chat-text'})));
         bubble.add_child(new St.Label({text: entry.time, x_align: align, style_class: 'pingoose-chat-time'}));
         ui.log.add_child(bubble);
     }
