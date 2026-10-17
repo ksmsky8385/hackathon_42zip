@@ -53,7 +53,11 @@ var Controller = class Controller {
         }
         if (!this._slots?.length && !this._slotsError) textRow('No open slots.');
         const footer = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
-        footer.remove_all_children(); footer.set_style('padding: 6px 24px 6px 0;');
+        footer.remove_all_children(); footer.set_style('padding: 6px 24px 6px 0; spacing: 8px;');
+        const open30m = new St.Button({label: '+30m Slot', can_focus: true, style_class: 'pingoose-clear-button'});
+        open30m.get_child()?.set_style?.('font-weight: bold; color: #85d6cb;');
+        open30m.connect('clicked', () => this._requestSlots('slots:open-30m'));
+        footer.add_child(open30m);
         const refresh = new St.Button({label: 'Refresh', can_focus: true, style_class: 'pingoose-clear-button'});
         refresh.connect('clicked', () => this._requestSlots('slots:list'));
         footer.add_child(refresh);

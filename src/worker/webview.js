@@ -720,6 +720,29 @@ class Worker {
     }
 
     command(command) {
+        if (command === 'slots:open-30m') {
+            if (!this.auth || this.signedOut) { emit({type: 'slots', error: 'Log in to manage slots.'}); return; }
+            this.slotsService ||= new imports.services.slotsService.SlotsService(this.context, allowedURI);
+            if (this.slotsService.busy) return;
+            const identity = this.auth;
+
+            const now = new Date();
+            const ms = 15 * 60 * 1000;
+            const startMs = Math.ceil((now.getTime() + 60 * 1000) / ms) * ms;
+            const endMs = startMs + 30 * 60 * 1000;
+            const pad = n => String(n).padStart(2, '0');
+            const fmt = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:00`;
+
+            const payload = {
+                begin: fmt(new Date(startMs)),
+                end: fmt(new Date(endMs))
+            };
+
+            this.slotsService.run('create', null, result => {
+                if (!stopped && this.auth?.subject === identity.subject) emit({type: 'slots', ...result, created30m: true});
+            }, payload);
+            return;
+        }
         if (command === 'slots:list' || command === 'slots:all' || command === 'slots:future' || /^slots:close:[0-9]+$/.test(command)) {
             if (!this.auth || this.signedOut) { emit({type: 'slots', error: 'Log in to manage slots.'}); return; }
             this.slotsService ||= new imports.services.slotsService.SlotsService(this.context, allowedURI);
