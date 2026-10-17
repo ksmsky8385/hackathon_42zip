@@ -151,6 +151,13 @@ function spoofedPair() {
     });
 }
 
+// Temporarily overrides Chat.LIMITS for one test.
+function withLimits(values) {
+    const saved = {...Chat.LIMITS};
+    Object.assign(Chat.LIMITS, values);
+    later(() => Object.assign(Chat.LIMITS, saved));
+}
+
 function service(options) {
     const chat = new Chat.ChatService(options);
     later(() => chat.destroy());
@@ -259,13 +266,13 @@ test('transport: no input for 10 seconds closes the connection', async () => {
     await until(() => client.closed, 'closed by 10s', 2500);
 });
 
-test('transport: HELLO and ACK are not rate limited, text is', async () => {
+test('transport: HELLO and ACKs within their own limit do not count as text, text does', async () => {
     const listen = port();
     const chat = plainService(listen);
     chat.start();
     const client = await rawClient(listen);
     let burst = hello('x');
-    for (let i = 0; i < 40; i++) burst += `\x1eACK id${i}\n`;
+    for (let i = 0; i < 15; i++) burst += `\x1eACK id${i}\n`;
     client.send(`${burst}one\n`);
     await until(() => incoming(chat, 'local').length === 1, 'text after control burst');
     await sleep(200);
@@ -292,6 +299,32 @@ test('transport: 1000-unit messages stay under 4096 bytes without broken charact
         assert(!text.includes('\uFFFD') && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(text), 'no broken characters');
         assert(ByteArray.fromString(`\x1eMSG abcdefabcdef ${text}`).length <= 4096, 'wire line within 4096 bytes');
     }
+});
+
+test('transport: more than LIMITS.ackPerSecond ACKs closes the connection', async () => {
+    const listen = port();
+    const chat = plainService(listen);
+    chat.start();
+    const client = await rawClient(listen);
+    let burst = hello('x');
+    for (let i = 0; i < 40; i++) burst += `\x1eACK id${i}\n`;
+    client.send(burst);
+    await until(() => client.closed, 'default limit (20/s) trips');
+    withLimits({ackPerSecond: 3});
+    const small = await rawClient(listen);
+    small.send(`${hello('y')}${'\x1eACK abcdefabcdef\n'.repeat(5)}`);
+    await until(() => small.closed, 'lowered limit trips at 4');
+});
+
+test('transport: invalid UTF-8 lines count towards the line rate limit', async () => {
+    const listen = port();
+    const chat = plainService(listen);
+    chat.start();
+    const client = await rawClient(listen);
+    const flood = new Uint8Array(24);
+    for (let i = 0; i < 24; i += 2) flood.set([0xff, 10], i);
+    client.sendBytes(flood);
+    await until(() => client.closed, 'invalid-line flood closes');
 });
 
 test('transport: regression A <-> B', async () => {
@@ -909,12 +942,15 @@ test('ack: a resent message is shown once and ACKed every time', async () => {
     assert(incoming(f.chat, 'local').join('|') === 'once only', `shown once: ${incoming(f.chat, 'local')}`);
 });
 
-test('ack: MSG without a hello is not accepted', async () => {
+test('ack: MSG or ACK before the hello exchange closes the connection', async () => {
     const f = fixture();
     const client = await rawClient(f.port);
-    client.send('\x1eMSG abcdefabcdef sneaky\nplain\n');
-    await until(() => incoming(f.chat, 'local').includes('plain'), 'plain line');
-    assert(!incoming(f.chat, 'local').includes('sneaky') && !client.lines.length, 'MSG ignored, nothing sent back');
+    client.send('\x1eMSG abcdefabcdef sneaky\n');
+    await until(() => client.closed, 'MSG before hello closes');
+    assert(!incoming(f.chat, 'local').includes('sneaky') && !client.lines.length, 'nothing recorded or sent back');
+    const other = await rawClient(f.port);
+    other.send('\x1eACK abcdefabcdef\n');
+    await until(() => other.closed, 'ACK before hello closes');
 });
 
 test('ack: chat.py peer -> sent without confirmation (legacy)', async () => {

@@ -7,6 +7,11 @@ const ByteArray = imports.byteArray;
 
 var PORT = 9000;
 var DOMAIN = '42gyeongsan.kr';
+// Tunable limits (tests override them; see CHAT.md §3).
+var LIMITS = {
+    linesPerSecond: 5,      // text, MSG and undecodable lines per connection
+    ackPerSecond: 20,       // ACK lines per connection, counted separately
+};
 const SEAT = /^c[0-9]+r[0-9]+s[0-9]+$/;
 const SEAT_HOST = /^(c[0-9]+r[0-9]+s[0-9]+)\.42gyeongsan\.kr$/;
 const LOGIN = /^[a-z0-9_-]{1,64}$/;
@@ -19,7 +24,6 @@ const FIRST_LINE_TIMEOUT = 10;
 const IDLE_TIMEOUT = 600;
 const CONNECT_TIMEOUT = 3;
 const HELLO_TIMEOUT = 3;
-const LINES_PER_SECOND = 5;
 const LOOKUP_TIMEOUT = 5;
 const LOOKUP_FRESH = 60000;
 const NOT_FOUND_TTL = 30000;
@@ -35,7 +39,8 @@ const TRUSTS = ['checking', 'waiting', 'match', 'claimed', 'absent', 'local', 's
 // Control lines start with RS and are never shown; HELLO and ACK do not count towards the rate limit.
 const CONTROL = '\x1e';
 const HELLO = '\x1ePINGOOSE/1 ';
-const UNMETERED = /^\x1e(PINGOOSE\/|ACK )/;
+const MSG = '\x1eMSG ';
+const ACK = '\x1eACK ';
 const MSG_LINE = /^\x1eMSG ([a-z0-9]{12}) (.*)$/;
 const ACK_LINE = /^\x1eACK ([a-z0-9]{12})$/;
 const REMOTE_ID = /^[a-z0-9]{12}$/;
@@ -646,7 +651,7 @@ var ChatService = class ChatService {
 
     _wrap(socket, ip) {
         const conn = {id: randomId(), socket, ip, outgoing: ip === null, seat: null, conv: null,
-            buffer: new Uint8Array(0), timer: 0, started: ip === null, window: 0, lines: 0, closed: false,
+            buffer: new Uint8Array(0), timer: 0, started: ip === null, window: 0, lines: 0, acks: 0, closed: false,
             hello: null, verified: false, greeting: 0, writes: [], writing: false, onHello: null, onLost: null};
         this._open.add(conn);
         return conn;
@@ -802,22 +807,18 @@ var ChatService = class ChatService {
 
     // Handles one received line; returns false when the connection must be closed.
     _line(conn, bytes) {
-        let text;
+        let text = null;
         try {
             text = new TextDecoder('utf-8', {fatal: true}).decode(bytes).replace(/\r$/, '');
-        } catch (_) {
-            return true;
-        }
+        } catch (_) { /* Undecodable: still counted below, then dropped. */ }
         conn.started = true;
         this._arm(conn, IDLE_TIMEOUT);
-        if (!UNMETERED.test(text)) {
-            const second = Math.floor(Date.now() / 1000);
-            if (conn.window !== second) {
-                conn.window = second;
-                conn.lines = 0;
-            }
-            if (++conn.lines > LINES_PER_SECOND) return false;
-        }
+        // The single HELLO is not metered; ACKs have their own budget; everything else is a line.
+        if (!text?.startsWith(HELLO) && !this._meter(conn, text?.startsWith(ACK) ? 'acks' : 'lines'))
+            return false;
+        if (text === null) return true;
+        // MSG/ACK before the hello exchange is a protocol violation.
+        if (!conn.hello && (text.startsWith(MSG) || text.startsWith(ACK))) return false;
         if (!this._usable(conn)) return true;
         if (text.startsWith(HELLO)) return this._receiveHello(conn, text);
         if (conn.hello && MSG_LINE.test(text)) this._receiveMessage(conn, ...MSG_LINE.exec(text).slice(1));
@@ -825,6 +826,16 @@ var ChatService = class ChatService {
         if (text.startsWith(CONTROL)) return true;
         if (text.trim()) this._entry(conn.conv, 'in', text, conn);
         return true;
+    }
+
+    // Per-connection, per-second counters; false once a limit is exceeded.
+    _meter(conn, kind) {
+        const second = Math.floor(Date.now() / 1000);
+        if (conn.window !== second) {
+            conn.window = second;
+            conn.lines = conn.acks = 0;
+        }
+        return ++conn[kind] <= (kind === 'acks' ? LIMITS.ackPerSecond : LIMITS.linesPerSecond);
     }
 
     // A hello is only ever a claim (§4.3); one per connection.
