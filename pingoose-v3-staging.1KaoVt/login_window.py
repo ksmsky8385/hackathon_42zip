@@ -63,9 +63,118 @@ class LoginWindow:
                 token = auth.split("Bearer ", 1)[1].strip()
                 if not self.captured_token:
                     self.captured_token = token
-                    self.save_and_quit(token)
+                    self.extract_tokens_and_quit(token)
 
-    def save_and_quit(self, token):
+    def extract_tokens_and_quit(self, token):
+        # 1. Try extracting refresh_token from React sessionStorage
+        js_code = """
+        (function() {
+            try {
+                for (let i = 0; i < sessionStorage.length; i++) {
+                    const k = sessionStorage.key(i);
+                    const v = sessionStorage.getItem(k);
+                    if (v && v.includes("refresh_token")) return v;
+                }
+            } catch (_) {}
+            return "";
+        })()
+        """
+        def on_js_done(view, result):
+            refresh_tok = None
+            try:
+                js_val = view.run_javascript_finish(result)
+                raw = js_val.get_js_value().to_string()
+                if raw and "refresh_token" in raw:
+                    parsed = json.loads(raw)
+                    refresh_tok = parsed.get("refresh_token")
+            except Exception:
+                pass
+
+            # 2. Fallback: acquire official refresh_token via session cookies PKCE
+            if not refresh_tok:
+                refresh_tok = self.fetch_refresh_token_via_cookies()
+
+            self.save_and_quit(token, refresh_tok)
+
+        self.view.run_javascript(js_code, None, on_js_done)
+
+    def fetch_refresh_token_via_cookies(self):
+        import sqlite3, shutil, tempfile, urllib.request, urllib.parse, http.cookiejar, secrets, hashlib, base64
+        sqlite_file = self.data_dir / "cookies.sqlite"
+        if not sqlite_file.exists():
+            return None
+
+        cj = http.cookiejar.CookieJar()
+        try:
+            tmp = tempfile.mktemp()
+            shutil.copyfile(str(sqlite_file), tmp)
+            conn = sqlite3.connect(tmp)
+            for name, val, host, path, exp, sec in conn.execute(
+                "SELECT name, value, host, path, expiry, isSecure FROM moz_cookies"
+            ):
+                cj.set_cookie(http.cookiejar.Cookie(
+                    version=0, name=name, value=val, port=None, port_specified=False,
+                    domain=host, domain_specified=True, domain_initial_dot=host.startswith("."),
+                    path=path, path_specified=True, secure=bool(sec), expires=exp,
+                    discard=False, comment=None, comment_url=None, rest={"HttpOnly": None}
+                ))
+
+            verifier = secrets.token_urlsafe(64)
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+            state = secrets.token_hex(16)
+            redirect_uri = "https://profile-v3.intra.42.fr/login/student"
+
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj), NoRedirect)
+            params = urllib.parse.urlencode({
+                "client_id": "frontend-react",
+                "redirect_uri": redirect_uri,
+                "response_type": "code",
+                "scope": "openid",
+                "state": state,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256"
+            })
+            auth_url = f"https://auth.42.fr/auth/realms/students-42/protocol/openid-connect/auth?{params}"
+            req = urllib.request.Request(auth_url, headers={"User-Agent": "Mozilla/5.0"})
+
+            loc = None
+            try:
+                resp = opener.open(req, timeout=5)
+                loc = resp.headers.get("Location")
+            except urllib.error.HTTPError as e:
+                loc = e.headers.get("Location")
+
+            if loc and "code=" in loc:
+                code = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)["code"][0]
+                tok_data = urllib.parse.urlencode({
+                    "grant_type": "authorization_code",
+                    "client_id": "frontend-react",
+                    "code": code,
+                    "redirect_uri": redirect_uri,
+                    "code_verifier": verifier
+                }).encode()
+                tok_req = urllib.request.Request(
+                    "https://auth.42.fr/auth/realms/students-42/protocol/openid-connect/token",
+                    data=tok_data,
+                    headers={
+                        "User-Agent": "Mozilla/5.0",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Origin": "https://profile-v3.intra.42.fr",
+                        "Referer": "https://profile-v3.intra.42.fr/"
+                    }
+                )
+                with opener.open(tok_req, timeout=5) as tok_resp:
+                    res = json.loads(tok_resp.read().decode())
+                    return res.get("refresh_token")
+        except Exception:
+            pass
+        return None
+
+    def save_and_quit(self, token, refresh_token=None):
         # Save token to session.json
         try:
             payload = token.split(".")[1]
@@ -78,6 +187,7 @@ class LoginWindow:
             "access_token": token,
             "token_data": {
                 "access_token": token,
+                "refresh_token": refresh_token,
                 "expires_in": 300,
             },
             "claims": claims,
