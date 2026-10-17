@@ -357,19 +357,13 @@ class Pingoose {
 
     _buildSettings() {
         const indicator = this._indicator;
-        const toolbar = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
-        toolbar.remove_all_children();
-        toolbar.add_style_class_name('pingoose-toolbar');
-        indicator.menu.addMenuItem(toolbar, 0);
         const mainItems = indicator.menu._getMenuItems();
         const settings = new PopupMenu.PopupMenuSection();
         indicator.menu.addMenuItem(settings);
         const gear = new St.Button({style_class: 'pingoose-settings-button', can_focus: true,
-            x_expand: false, x_align: Clutter.ActorAlign.END, y_align: Clutter.ActorAlign.START, accessible_name: 'Settings'});
+            x_expand: false, x_align: Clutter.ActorAlign.END, y_align: Clutter.ActorAlign.CENTER, accessible_name: 'Settings'});
         gear.set_child(new St.Icon({icon_name: 'emblem-system-symbolic', icon_size: 18}));
-        const toolbarSpace = new St.Widget({x_expand: true});
-        toolbar.add_child(toolbarSpace);
-        toolbar.add_child(gear);
+        indicator.profileHeader.add_child(gear);
         const welcome = new PopupMenu.PopupMenuSection();
         indicator.menu.addMenuItem(welcome);
         // A plain full-width container avoids menu-item ornament/indent columns.
