@@ -129,6 +129,7 @@ class Pingoose {
 
         this._notifications = [];
         this._auth = null;
+        this._loggedOut = false;
         this._userId = '253333';
         this._seenIds = new Set();
 
@@ -142,7 +143,14 @@ class Pingoose {
             return GLib.SOURCE_CONTINUE;
         });
 
-        this._indicator.menu.addAction('새로고침 (토큰 재발급)', () => this._refreshToken());
+        this._indicator.menu.addAction('새로고침 (로그인 / 토큰 갱신)', () => {
+            this._loggedOut = false;
+            this._refreshToken(() => {
+                this._pollScaleTeams();
+                this._pollProjects();
+                this._pollProfile();
+            });
+        });
         this._indicator.menu.addAction('테스트 알림 보내기', () => this._sendTestNotification());
 
         const flashMenu = new PopupMenu.PopupSubMenuMenuItem('');
@@ -180,6 +188,7 @@ class Pingoose {
     }
 
     _onTimerTick() {
+        if (this._loggedOut || !this._auth) return;
         this._pulseCounter++;
 
         // 1. 매 10초마다: 평가 감시 및 상단 바 시계(초) 흐름 갱신!
@@ -247,8 +256,8 @@ class Pingoose {
     }
 
     _apiGet(url, callback) {
-        if (!this._auth) {
-            this._refreshToken(() => this._apiGet(url, callback));
+        if (this._loggedOut || !this._auth) {
+            callback(0, null);
             return;
         }
 
@@ -343,23 +352,28 @@ class Pingoose {
     }
 
     _logout() {
+        this._loggedOut = true;
         this._auth = null;
         this._notifications = [];
         this._seenIds.clear();
 
-        // 1. 세션 파일 삭제
-        const sessionFile = Gio.File.new_for_path(
-            GLib.build_filenamev([GLib.get_user_state_dir(), 'pingoose', 'session.json'])
-        );
-        try { sessionFile.delete(null); } catch (_) {}
+        // 1. 모든 경로의 세션 / 토큰 / 쿠키 파일 완전 삭제!
+        const deleteFiles = [
+            GLib.build_filenamev([GLib.get_user_state_dir(), 'pingoose', 'session.json']),
+            GLib.build_filenamev([GLib.get_home_dir(), 'hack42', 'session.json']),
+            GLib.build_filenamev([GLib.get_home_dir(), 'hack42', 'project', 'session.json']),
+            GLib.build_filenamev([GLib.get_home_dir(), 'hack42', 'cookies.json']),
+            GLib.build_filenamev([GLib.get_user_data_dir(), 'pingoose', 'cookies.sqlite']),
+            GLib.build_filenamev([GLib.get_user_state_dir(), 'pingoose', 'profile-avatar.jpg']),
+            GLib.build_filenamev([GLib.get_user_state_dir(), 'pingoose', 'profile-avatar']),
+        ];
 
-        // 2. 아바타 파일 삭제
-        for (const name of ['profile-avatar.jpg', 'profile-avatar']) {
-            const f = Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_state_dir(), 'pingoose', name]));
+        for (const filePath of deleteFiles) {
+            const f = Gio.File.new_for_path(filePath);
             try { f.delete(null); } catch (_) {}
         }
 
-        // 3. UI 초기화
+        // 2. UI 완전 초기화
         if (this._indicator) {
             this._indicator.profileName.text = '로그인 필요';
             this._indicator.profileLogin.text = '';
@@ -367,6 +381,7 @@ class Pingoose {
             this._indicator.avatar.set_child(new St.Icon({icon_name: 'avatar-default-symbolic', icon_size: 36}));
             this._indicator.status.label.text = '로그아웃됨 · 새로고침을 눌러 로그인';
             this._indicator.updateProjects([]);
+            this._indicator.count.text = '42';
         }
         this._renderCards();
     }
