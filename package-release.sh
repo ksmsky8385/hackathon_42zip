@@ -15,5 +15,6 @@ gnome-extensions pack --force --out-dir="$out" \
     --extra-source=profileParser.js \
     --extra-source=agendaService.js \
     --extra-source=logtimeService.js \
-    --extra-source=slotsService.js .
+    --extra-source=slotsService.js \
+    --extra-source=systemSessionHook.js .
 printf 'Release package: %s/pingoose@local.shell-extension.zip\n' "$out"

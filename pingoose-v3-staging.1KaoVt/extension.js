@@ -304,6 +304,9 @@ class Pingoose {
         this._settings = imports.misc.extensionUtils.getSettings();
         this._notificationSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.notifications'});
         this._flashManager = new FlashManager(this._settings);
+        this._slotsService = new SlotsService();
+        this._systemSessionHook = new SystemSessionHook(this._slotsService);
+        this._systemSessionHook.enable();
         this._indicator = new Indicator();
         this._indicator.onLogin = () => this._send('login');
         this._indicator.onCountChanged = () => this._updatePanelLabel();
@@ -912,6 +915,8 @@ class Pingoose {
             this._settings.disconnect(this._settingsChanged);
         this._settingsChanged = 0;
         this._clearFlash();
+        this._systemSessionHook?.disable();
+        this._systemSessionHook = null;
         this._settings = null;
         this._notificationSettings = null;
         const proc = this._process;

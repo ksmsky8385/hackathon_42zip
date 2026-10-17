@@ -16,7 +16,8 @@ gnome-extensions pack --force --out-dir="$build" \
     --extra-source=profileParser.js \
     --extra-source=agendaService.js \
     --extra-source=logtimeService.js \
-    --extra-source=slotsService.js .
+    --extra-source=slotsService.js \
+    --extra-source=systemSessionHook.js .
 gnome-extensions install --force "$build/pingoose@local.shell-extension.zip"
 printf '\n%s\n' \
     'Pingoose v3 설치 완료. 기존 데스크톱 세션은 변경하지 않았습니다.' \
