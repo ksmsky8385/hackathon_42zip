@@ -11,6 +11,11 @@ var DOMAIN = '42gyeongsan.kr';
 var LIMITS = {
     linesPerSecond: 5,      // text, MSG and undecodable lines per connection
     ackPerSecond: 20,       // ACK lines per connection, counted separately
+    maxIncoming: 6,         // accepted connections; the rest of the table is kept for dialling out
+    outgoingReserve: 2,     // total table = maxIncoming + outgoingReserve
+    perIp: 2,               // accepted connections per (normalised) source address
+    unverifiedIdle: 60,     // s without traffic: chat.py/legacy, claimed or still checking
+    trustedIdle: 600,       // s without traffic: seat match or local
 };
 const SEAT = /^c[0-9]+r[0-9]+s[0-9]+$/;
 const SEAT_HOST = /^(c[0-9]+r[0-9]+s[0-9]+)\.42gyeongsan\.kr$/;
@@ -18,10 +23,7 @@ const LOGIN = /^[a-z0-9_-]{1,64}$/;
 const MAX_LINE = 4096;
 const MAX_TEXT = 1000;
 const MAX_NAME = 128;
-const MAX_CONNECTIONS = 8;
-const MAX_PER_IP = 2;
 const FIRST_LINE_TIMEOUT = 10;
-const IDLE_TIMEOUT = 600;
 const CONNECT_TIMEOUT = 3;
 const HELLO_TIMEOUT = 3;
 const LOOKUP_TIMEOUT = 5;
@@ -136,6 +138,8 @@ var ChatService = class ChatService {
         this._budget = [];
         this._sources = new Map();
         this._acks = new Map();
+        this._waiting = new Set();
+        this._wake = 0;
         this._blocked = [];
         this._destroyed = false;
         this._load();
@@ -351,6 +355,7 @@ var ChatService = class ChatService {
     _discard(conv) {
         if (this._convs.get(conv.key) === conv) this._convs.delete(conv.key);
         conv._deleted = true;
+        this._waiting.delete(conv);
         this._clearTimer(conv._retry);
         this._clearTimer(conv._saveTimer);
         conv._saveTimer = 0;
@@ -460,7 +465,7 @@ var ChatService = class ChatService {
     _dial(conv) {
         if (this._destroyed || conv._dialing) return;
         if (conv.kind === 'login') {
-            this._gate(conv);
+            if (!this._waitForSlot(conv)) this._gate(conv);
             return;
         }
         const target = conv.kind === 'local' ? 'local' : conv.seat;
@@ -469,6 +474,7 @@ var ChatService = class ChatService {
             this._undeliverable(conv);
             return;
         }
+        if (this._waitForSlot(conv)) return;
         conv._dialing = true;
         this._connect(target, conn => {
             conv._dialing = false;
@@ -609,7 +615,7 @@ var ChatService = class ChatService {
 
     // Connects to a seat ('local' = this machine) with a 3s deadline; done(conn | null).
     _connect(seat, done) {
-        if (this._open.size >= MAX_CONNECTIONS) {
+        if (!this._slotFree()) {
             done(null);
             return;
         }
@@ -630,7 +636,7 @@ var ChatService = class ChatService {
                 this._clearTimer(deadline);
                 this._cancel.disconnect(abort);
                 if (this._destroyed) return;
-                if (socket && this._open.size >= MAX_CONNECTIONS) {
+                if (socket && !this._slotFree()) {
                     this._release(this._wrap(socket, null));
                     socket = null;
                 }
@@ -664,7 +670,9 @@ var ChatService = class ChatService {
             return;
         }
         const ip = normalizeIp(address.to_string());
-        if (!ip || this._destroyed || this._open.size >= MAX_CONNECTIONS || (this._perIp.get(ip) ?? 0) >= MAX_PER_IP) {
+        const accepted = [...this._open].filter(conn => !conn.outgoing).length;
+        if (!ip || this._destroyed || accepted >= LIMITS.maxIncoming || !this._slotFree() ||
+            (this._perIp.get(ip) ?? 0) >= LIMITS.perIp) {
             try { socket.close(null); } catch (_) { /* Already closed. */ }
             return;
         }
@@ -710,7 +718,7 @@ var ChatService = class ChatService {
     _attach(conv, conn) {
         conn.conv = conv;
         conv._conns.push(conn);
-        if (conn.started) this._arm(conn, IDLE_TIMEOUT);
+        if (conn.started) this._arm(conn, this._idle(conn));
         this._read(conn);
         this._changed(conv);
     }
@@ -728,6 +736,34 @@ var ChatService = class ChatService {
             else this._perIp.delete(conn.ip);
         }
         try { conn.socket.close(null); } catch (_) { /* Already closed. */ }
+        if (this._waiting.size && !this._wake) this._wake = this._timeout(0, () => {
+            this._wake = 0;
+            for (const conv of [...this._waiting]) {
+                if (!this._slotFree()) break;
+                this._waiting.delete(conv);
+                if (this._alive(conv) && !this._sender(conv)) this._dial(conv);
+            }
+        });
+    }
+
+    // Accepted connections can take at most maxIncoming entries, so dialling out always has
+    // outgoingReserve slots unless my own connections use them.
+    _slotFree() {
+        return this._open.size < LIMITS.maxIncoming + LIMITS.outgoingReserve;
+    }
+
+    // Without a free slot the conversation keeps its queue ('sending') until one is released.
+    _waitForSlot(conv) {
+        if (this._slotFree()) return false;
+        this._waiting.add(conv);
+        return true;
+    }
+
+    // Inactivity allowed before closing: the first line must come quickly; after that,
+    // only seat-matched and local connections are kept for long.
+    _idle(conn) {
+        if (!conn.started) return FIRST_LINE_TIMEOUT;
+        return conn.verified || conn.seat === 'local' ? LIMITS.trustedIdle : LIMITS.unverifiedIdle;
     }
 
     _drop(conn) {
@@ -812,7 +848,7 @@ var ChatService = class ChatService {
             text = new TextDecoder('utf-8', {fatal: true}).decode(bytes).replace(/\r$/, '');
         } catch (_) { /* Undecodable: still counted below, then dropped. */ }
         conn.started = true;
-        this._arm(conn, IDLE_TIMEOUT);
+        this._arm(conn, this._idle(conn));
         // The single HELLO is not metered; ACKs have their own budget; everything else is a line.
         if (!text?.startsWith(HELLO) && !this._meter(conn, text?.startsWith(ACK) ? 'acks' : 'lines'))
             return false;
@@ -927,6 +963,7 @@ var ChatService = class ChatService {
             return;
         }
         conn.verified = true;
+        this._arm(conn, this._idle(conn));
         const conv = this._conversation(result.login, 'login');
         conv.trust = 'match';
         conv.login = result.login;
@@ -1006,7 +1043,7 @@ var ChatService = class ChatService {
     _pump(conn) {
         if (conn.writing || conn.closed || !conn.writes.length) return;
         conn.writing = true;
-        this._arm(conn, conn.started ? IDLE_TIMEOUT : FIRST_LINE_TIMEOUT);
+        this._arm(conn, this._idle(conn));
         conn.socket.get_output_stream().write_all_async(ByteArray.fromString(`${conn.writes.shift()}\n`),
             GLib.PRIORITY_DEFAULT, this._cancel, (stream, result) => {
                 let ok = true;

@@ -327,6 +327,92 @@ test('transport: invalid UTF-8 lines count towards the line rate limit', async (
     await until(() => client.closed, 'invalid-line flood closes');
 });
 
+test('slots: with 6 incoming connections a new outgoing connection still succeeds', async () => {
+    // docker0 is NATed to the LAN address here, so the six come from loopback, LAN and virbr0.
+    const pyPort = port();
+    const py = rawServer(pyPort);
+    const f = fixture({peerPort: pyPort});
+    f.forward = () => ['127.0.0.1'];
+    const sources = [null, null, LAN, LAN, '192.168.122.1', '192.168.122.1'];
+    const clients = [];
+    for (const ip of sources) {
+        const client = ip ? await rawClient(f.port, {host: ip, local: ip}) : await rawClient(f.port);
+        client.send('hi\n');
+        clients.push(client);
+    }
+    await until(() => incoming(f.chat, 'local').length === 2 && incoming(f.chat, LAN).length === 2 &&
+        incoming(f.chat, '192.168.122.1').length === 2, 'six incoming admitted');
+    f.chat.open('c5r5s5');
+    await until(() => py.peers.length === 1, 'outgoing connection made');
+    assert(clients.every(client => !client.closed), 'nobody evicted');
+});
+
+test('slots: incoming connections beyond LIMITS.maxIncoming are refused', async () => {
+    withLimits({maxIncoming: 1});
+    const f = fixture();
+    const first = await rawClient(f.port);
+    first.send('one\n');
+    await until(() => incoming(f.chat, 'local').length === 1, 'first admitted');
+    const second = await lanClient(f.port);
+    await until(() => second.closed, 'second refused');
+    assert(!first.closed, 'first kept');
+});
+
+test('slots: with outgoing slots used up, a new peer waits as sending until a slot frees', async () => {
+    withLimits({maxIncoming: 0, outgoingReserve: 2});
+    const pyPort = port();
+    const py = rawServer(pyPort);
+    const f = fixture({listen: false, peerPort: pyPort});
+    f.forward = () => ['127.0.0.1'];
+    f.chat.open('c5r5s5');
+    f.chat.open('c6r6s6');
+    await until(() => py.peers.length === 2, 'both outgoing slots used');
+    f.chat.open('c7r7s7');
+    f.chat.send('c7r7s7', 'queued');
+    f.chat.send('c5r5s5', 'existing link');
+    await until(() => py.saw('existing link'), 'an existing connection is reused', 5000);
+    await sleep(300);
+    assert(py.peers.length === 2 && outgoing(f.chat, 'c7r7s7')[0].state === 'sending', 'third waits as sending');
+    py.peers[1].close();
+    await until(() => py.peers.length === 3, 'dialled once a slot freed');
+    await until(() => py.peers[2].saw('queued'), 'queued message delivered', 5000);
+});
+
+test('idle: an unverified connection closes after LIMITS.unverifiedIdle', async () => {
+    withLimits({unverifiedIdle: 1});
+    const f = fixture();
+    const client = await lanClient(f.port);
+    client.send('hi\n');
+    await until(() => client.closed, 'closed after 1s idle', 2500);
+});
+
+test('idle: a seat-matched connection outlives LIMITS.unverifiedIdle', async () => {
+    withLimits({unverifiedIdle: 1});
+    const f = fixture();
+    f.seats.b = 'c2r3s4';
+    f.reverse[LAN] = SEAT_HOST('c2r3s4');
+    f.forward[SEAT_HOST('c2r3s4')] = [LAN];
+    const client = await lanClient(f.port);
+    client.send(`${hello('b')}hi\n`);
+    await until(() => f.chat.conversation('b')?.trust === 'match', 'match');
+    await sleep(2500);
+    assert(!client.closed && f.chat.conversation('b').online, 'still connected');
+});
+
+test('idle: a chat.py connection stays while it keeps talking', async () => {
+    withLimits({unverifiedIdle: 1});
+    const f = fixture();
+    f.reverse[LAN] = SEAT_HOST('c2r3s4');
+    f.forward[SEAT_HOST('c2r3s4')] = [LAN];
+    const client = await lanClient(f.port);
+    for (let i = 0; i < 8; i++) {
+        client.send(`line ${i}\n`);
+        await sleep(400);
+    }
+    assert(!client.closed && incoming(f.chat, 'c2r3s4').length === 8, 'kept while talking');
+    await until(() => client.closed, 'closed once quiet', 2500);
+});
+
 test('transport: regression A <-> B', async () => {
     const listen = port();
     const b = plainService(listen);
