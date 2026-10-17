@@ -158,17 +158,7 @@ class Pingoose {
         this._lastFlash = -Infinity;
         this._settings = imports.misc.extensionUtils.getSettings();
         this._indicator = new Indicator();
-        this._indicator.onLogin = () => {
-            this._loggedOut = false;
-            try {
-                Gio.AppInfo.launch_default_for_uri('https://profile-v3.intra.42.fr/', global.create_app_launch_context(0, -1));
-            } catch (_) {}
-            this._refreshToken(() => {
-                this._pollScaleTeams();
-                this._pollProjects();
-                this._pollProfile();
-            });
-        };
+        this._indicator.onLogin = () => this._startLogin();
         Main.panel.addToStatusArea(Me.uuid, this._indicator);
 
         this._notifications = [];
@@ -237,6 +227,63 @@ class Pingoose {
             this._pollScaleTeams();
             this._pollProjects();
             this._pollProfile();
+        });
+    }
+
+    _startLogin() {
+        this._loggedOut = false;
+
+        // 1단계: 무인(Headless) 갱신 시도 (세션이 살아있으면 창 띄울 필요도 없음)
+        this._refreshToken(() => {
+            this._pollScaleTeams();
+            this._pollProjects();
+            this._pollProfile();
+        });
+
+        // 2단계: 세션이 없어 갱신되지 않으면 1회성 WebKit 로그인 창 호출!
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+            if (this._auth) return GLib.SOURCE_REMOVE;
+
+            const candidates = [
+                GLib.build_filenamev([Me.path, 'login_window.py']),
+                GLib.build_filenamev([GLib.get_home_dir(), 'hack42', 'project', 'login_window.py']),
+            ];
+            let pyScript = null;
+            for (const path of candidates) {
+                if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
+                    pyScript = path;
+                    break;
+                }
+            }
+            if (!pyScript) return GLib.SOURCE_REMOVE;
+
+            const pyBin = '/usr/bin/python3';
+            const launcher = new Gio.SubprocessLauncher({
+                flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
+            });
+
+            try {
+                const proc = launcher.spawnv([pyBin, pyScript]);
+                proc.communicate_utf8_async(null, null, (child, res) => {
+                    try {
+                        const [ok, stdout] = child.communicate_utf8_finish(res);
+                        const outText = (stdout || '').trim();
+                        if (outText.includes('"status": "success"') || outText.startsWith('{')) {
+                            const data = JSON.parse(outText);
+                            if (data.token) {
+                                this._auth = `Bearer ${data.token}`;
+                                this._extractUserId(data.token);
+                                if (this._indicator) this._indicator.setLoggedIn(true);
+                                this._pollScaleTeams();
+                                this._pollProjects();
+                                this._pollProfile();
+                            }
+                        }
+                    } catch (_) {}
+                });
+            } catch (_) {}
+
+            return GLib.SOURCE_REMOVE;
         });
     }
 
