@@ -185,7 +185,9 @@ helper 명령 `chat-lookup:<login>` → `{type:'chat-user', login, seat, name, a
 
 ## 6. 기록과 차단 (②-b)
 
-- 위치: `~/.local/state/pingoose/chat/`(0700), 파일 0600, 대화별 `<key>.json`. 키는 `[a-z0-9._-]`만 허용합니다.
+- 위치: `~/.local/state/pingoose/chat/`(0700), 파일 0600.
+- 파일 이름에만 종류 접두사를 붙입니다: `login-<login>.json`, `seat-<seat>.json`, `ip-<ip>.json`, `local.json`. 메모리 키는 §12 그대로(`'b' | 'c2r3s4' | 'local' | IP`)이고, 파일 이름에서 키를 거꾸로 만들지 않습니다(파일 안의 `key`·`kind`로 이름을 다시 계산해 일치할 때만 읽음). `blocked.json`과는 겹치지 않습니다.
+- 접두사 없는 이전 형식(`<key>.json`)은 **무시**합니다(읽지도 지우지도 않음). 이 형식은 개발 브랜치에만 있었고 배포된 적이 없습니다.
 - 항목: `{id, connId, dir: 'in'|'out'|'sys', text, ts, state}`. `ts`는 **내가 받거나 보낸 시각**입니다(상대 시계를 쓰지 않음).
 - 대화당 최근 200개만 보관합니다.
 - 저장: 1초 디바운스, `replace_contents_async`(임시 파일 → rename, 원자적 교체). `destroy()`에서는 **변경된 대화만** 동기 flush합니다.

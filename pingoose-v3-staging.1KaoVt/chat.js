@@ -30,7 +30,6 @@ const MAX_HISTORY = 200;
 const ACK_TIMEOUT = 5;
 const MAX_SEEN = 500;
 const SAVE_DELAY = 1;
-const FILE_KEY = /^[a-z0-9._-]+$/;
 const KINDS = ['login', 'seat', 'local'];
 const TRUSTS = ['checking', 'waiting', 'match', 'claimed', 'absent', 'local', 'seat'];
 // Control lines start with RS and are never shown; HELLO and ACK do not count towards the rate limit.
@@ -53,6 +52,21 @@ function randomId() {
     let id = '';
     for (let i = 0; i < 12; i++) id += ID_CHARS[GLib.random_int_range(0, ID_CHARS.length)];
     return id;
+}
+
+// Logins that could pass for another kind of key are never looked up or promoted.
+function reservedLogin(login) {
+    return SEAT.test(login) || login === 'local';
+}
+
+// File name for a conversation, prefixed by kind so keys of different kinds (and blocked.json)
+// can never collide; the in-memory key stays as in §12. Null when it must not be stored.
+function fileName(kind, key, seat) {
+    if (kind === 'local') return key === 'local' ? 'local.json' : null;
+    if (kind === 'login') return LOGIN.test(key) && !reservedLogin(key) ? `login-${key}.json` : null;
+    if (kind !== 'seat') return null;
+    if (seat) return key === seat && SEAT.test(key) ? `seat-${key}.json` : null;
+    return /^[0-9.]+$/.test(key) ? `ip-${key}.json` : null;
 }
 
 function parseHello(text) {
@@ -325,7 +339,7 @@ var ChatService = class ChatService {
         this._clearTimer(conv._retry);
         this._clearTimer(conv._saveTimer);
         conv._saveTimer = 0;
-        try { this._file(conv.key)?.delete(null); } catch (_) { /* Never saved. */ }
+        try { this._file(conv)?.delete(null); } catch (_) { /* Never saved. */ }
     }
 
     _matches(rule, conv) {
@@ -819,9 +833,9 @@ var ChatService = class ChatService {
         }
         const conv = conn.conv;
         if (conv.kind === 'local') return true;
-        if (!conn.seat) {
-            conv.claimedLogin = hello.login;
-            this._setTrust(conv, 'claimed');
+        // claimedLogin is display-only: never a key, a block rule, a merge target or evidence.
+        if (!conn.seat || reservedLogin(hello.login)) {
+            this._claimed(conn, hello.login);
             return true;
         }
         if (conv.trust !== 'match') this._setTrust(conv, 'checking');
@@ -831,12 +845,17 @@ var ChatService = class ChatService {
                 this._verify(conn, result);
                 return;
             }
-            conn.conv.claimedLogin = hello.login;
-            this._setTrust(conn.conv, 'claimed');
-            if (!conn.outgoing) conn.conv.request = conn.conv.request || !conn.conv.history.some(entry => entry.dir === 'out');
-            this._changed(conn.conv);
+            this._claimed(conn, hello.login);
         });
         return true;
+    }
+
+    _claimed(conn, login) {
+        const conv = conn.conv;
+        conv.claimedLogin = login;
+        // A conversation I started myself is not a request, whoever answers.
+        if (!conn.outgoing) conv.request = conv.request || !conv.history.some(entry => entry.dir === 'out');
+        this._setTrust(conv, 'claimed');
     }
 
     _greeted(conn) {
@@ -980,9 +999,9 @@ var ChatService = class ChatService {
 
     // --- internals: history and block list (§6) -------------------------------------------------
 
-    _file(key) {
-        if (!this._stateDir || !FILE_KEY.test(key) || key === 'blocked') return null;
-        return Gio.File.new_for_path(GLib.build_filenamev([this._stateDir, `${key}.json`]));
+    _file(conv) {
+        const name = this._stateDir ? fileName(conv.kind, conv.key, conv.seat) : null;
+        return name ? Gio.File.new_for_path(GLib.build_filenamev([this._stateDir, name])) : null;
     }
 
     _load() {
@@ -1006,9 +1025,9 @@ var ChatService = class ChatService {
             files = directory.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
             let info;
             while ((info = files.next_file(null))) {
-                const key = info.get_name().replace(/\.json$/, '');
-                if (info.get_name() === key || !this._file(key)) continue;
-                this._restore(key, this._readJson(directory.get_child(info.get_name())));
+                // Pre-namespace files (<key>.json) never match their recomputed name and are ignored.
+                const name = info.get_name();
+                if (name.endsWith('.json') && name !== 'blocked.json') this._restore(name, this._readJson(directory.get_child(name)));
             }
         } catch (_) { /* Keep whatever loaded. */ } finally { files?.close(null); }
     }
@@ -1022,8 +1041,10 @@ var ChatService = class ChatService {
     }
 
     // Invalid files are skipped, never rewritten until the conversation changes.
-    _restore(key, data) {
-        if (data?.key !== key || !KINDS.includes(data.kind) || !Array.isArray(data.history)) return;
+    _restore(name, data) {
+        if (typeof data?.key !== 'string' || !KINDS.includes(data.kind) || !Array.isArray(data.history)) return;
+        if (fileName(data.kind, data.key, seatOf(data.seat)) !== name) return;
+        const key = data.key;
         const history = data.history.filter(entry => typeof entry?.id === 'string' && ['in', 'out', 'sys'].includes(entry.dir) &&
             typeof entry.text === 'string' && Number.isFinite(entry.ts)).slice(-MAX_HISTORY).map(entry => ({
             id: entry.id, connId: typeof entry.connId === 'string' ? entry.connId : null, dir: entry.dir, text: entry.text, ts: entry.ts,
@@ -1057,7 +1078,7 @@ var ChatService = class ChatService {
     }
 
     _dirty(conv) {
-        if (!this._file(conv.key) || conv._deleted || this._destroyed) return;
+        if (!this._file(conv) || conv._deleted || this._destroyed) return;
         conv._dirty = true;
         if (!conv._saveTimer) conv._saveTimer = this._timeout(SAVE_DELAY, () => {
             conv._saveTimer = 0;
@@ -1067,7 +1088,7 @@ var ChatService = class ChatService {
 
     // Atomic replace (temporary file, then rename) off the main loop.
     _save(conv) {
-        const file = this._file(conv.key);
+        const file = this._file(conv);
         if (!file || conv._deleted || this._destroyed) return;
         if (conv._writing) {
             conv._again = true;
@@ -1094,7 +1115,7 @@ var ChatService = class ChatService {
 
     _saveNow(conv) {
         try {
-            this._file(conv.key)?.replace_contents(this._snapshot(conv), null, false,
+            this._file(conv)?.replace_contents(this._snapshot(conv), null, false,
                 Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION, null);
             conv._dirty = false;
         } catch (_) { /* Best effort at shutdown. */ }
