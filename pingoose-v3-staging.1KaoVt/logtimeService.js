@@ -7,7 +7,7 @@ const ByteArray = imports.byteArray;
 
 const LOGTIME_ENDPOINT = 'https://intrapy.intra.42.fr/api/v1/users/me/locations_stats';
 
-class LogtimeService {
+var LogtimeService = class LogtimeService {
     constructor(session, stateDirectory) {
         this.session = session;
         this.stateDirectory = stateDirectory;

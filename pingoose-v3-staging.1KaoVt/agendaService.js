@@ -7,7 +7,7 @@ const ByteArray = imports.byteArray;
 
 const AGENDA_ENDPOINT = 'https://profile.intra.42.fr/events/user_events.json';
 
-class AgendaService {
+var AgendaService = class AgendaService {
     constructor(session) {
         this.session = session;
         this.pending = false;

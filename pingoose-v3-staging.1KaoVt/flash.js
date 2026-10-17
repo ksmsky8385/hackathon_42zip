@@ -5,7 +5,7 @@
 const {Clutter, GLib, St} = imports.gi;
 const Main = imports.ui.main;
 
-class FlashManager {
+var FlashManager = class FlashManager {
     constructor(settings) {
         this._settings = settings;
         this._flashActors = [];

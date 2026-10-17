@@ -2,7 +2,7 @@
  * DOM and Logtime parsing utilities for Pingoose.
  */
 
-function readProfileDOM(login) {
+var readProfileDOM = function readProfileDOM(login) {
     const text = (document.body?.innerText || '').replace(/\s+/g, ' ');
     const heading = Array.from(document.querySelectorAll('h1')).find(h => /^\d{1,3}$/.test(h.textContent.trim()));
     const progress = text.match(/(?:^|\s)(\d{1,3})\s*%/);
@@ -60,7 +60,7 @@ function readProfileDOM(login) {
     });
 }
 
-function summarizeLogtime(data, date = new Date()) {
+var summarizeLogtime = function summarizeLogtime(data, date = new Date()) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('invalid-logtime');
     const year = date.getFullYear(), month = String(date.getMonth() + 1).padStart(2, '0');
     const prefix = `${year}-${month}-`;
