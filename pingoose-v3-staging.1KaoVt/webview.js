@@ -49,6 +49,28 @@ function privateDirectory(path) {
         throw new Error('storage-error');
     file.set_attribute_uint32('unix::mode', 0o700, Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
 }
+// Reads a whole HTTP body (null when it fails or exceeds limit). A single read_bytes returns
+// only what has arrived so far, which truncates large API responses and images.
+function readAll(stream, limit, done) {
+    const chunks = [];
+    let size = 0;
+    const finish = bytes => {
+        try { stream.close(null); } catch (_) {}
+        done(bytes);
+    };
+    const next = () => stream.read_bytes_async(32768, GLib.PRIORITY_DEFAULT, null, (input, result) => {
+        let bytes;
+        try { bytes = input.read_bytes_finish(result).get_data() || new Uint8Array(0); } catch (_) { finish(null); return; }
+        size += bytes.length;
+        if (size > limit) { finish(null); return; }
+        if (bytes.length) { chunks.push(bytes); next(); return; }
+        const all = new Uint8Array(size);
+        let offset = 0;
+        for (const chunk of chunks) { all.set(chunk, offset); offset += chunk.length; }
+        finish(all);
+    });
+    next();
+}
 function profileURI(uri) {
     try {
         const parsed = GLib.Uri.parse(uri || '', GLib.UriFlags.NONE);
@@ -549,25 +571,31 @@ class Worker {
 
         this.session.send_async(message, null, (session, result) => {
             if (stopped) return;
-            let user;
-            try {
-                const stream = session.send_finish(result);
-                const code = message.status_code;
+            let stream;
+            try { stream = session.send_finish(result); } catch (_) { reply({error: 'rate-limited'}); return; }
+            const code = message.status_code;
+            if (code !== 200) {
+                try { stream.close(null); } catch (_) {}
                 if (code === 404) { reply({error: 'not-found'}); return; }
                 if (code === 401) { reply({error: 'login-needed'}); return; }
                 if (code === 429) {
                     const delay = Math.max(30, Model.retryAfter(message.response_headers.get_one('Retry-After')));
                     this.notBefore = Math.max(this.notBefore, now() + delay);
                 }
-                if (code !== 200) { reply({error: 'rate-limited'}); return; }
-                user = JSON.parse(ByteArray.toString(stream.read_bytes(65536, null).get_data()));
-            } catch (_) { reply({error: 'rate-limited'}); return; }
-            const answer = {
-                seat: typeof user?.location === 'string' && user.location ? user.location.toLowerCase() : null,
-                name: typeof user?.displayname === 'string' ? user.displayname : login,
-            };
-            if (typeof user?.image !== 'string' || !user.image) { reply({...answer, avatar: false}); return; }
-            this.fetchChatAvatar(user.image, login, saved => reply({...answer, avatar: saved}));
+                reply({error: 'rate-limited'});
+                return;
+            }
+            readAll(stream, 1000000, bytes => {
+                if (stopped) return;
+                let user;
+                try { user = JSON.parse(ByteArray.toString(bytes)); } catch (_) { reply({error: 'rate-limited'}); return; }
+                const answer = {
+                    seat: typeof user?.location === 'string' && user.location ? user.location.toLowerCase() : null,
+                    name: typeof user?.displayname === 'string' ? user.displayname : login,
+                };
+                if (typeof user?.image !== 'string' || !user.image) { reply({...answer, avatar: false}); return; }
+                this.fetchChatAvatar(user.image, login, saved => reply({...answer, avatar: saved}));
+            });
         });
     }
 
@@ -579,20 +607,26 @@ class Worker {
 
         this.session.send_async(msg, null, (s, res) => {
             if (stopped) return;
-            let saved = false;
-            try {
-                const stream = s.send_finish(res);
-                if (msg.status_code === 200) {
-                    const bytes = stream.read_bytes(2000000, null).get_data();
+            let stream;
+            try { stream = s.send_finish(res); } catch (_) { done(false); return; }
+            if (msg.status_code !== 200) {
+                try { stream.close(null); } catch (_) {}
+                done(false);
+                return;
+            }
+            readAll(stream, 2000000, bytes => {
+                if (stopped) return;
+                let saved = false;
+                try {
                     if (bytes && bytes.length > 500) {
                         Gio.File.new_for_path(`${this.stateDirectory}/chat-avatar-${login}`).replace_contents(
                             bytes, null, false, Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION, null
                         );
                         saved = true;
                     }
-                }
-            } catch (_) {}
-            done(saved);
+                } catch (_) {}
+                done(saved);
+            });
         });
     }
 
