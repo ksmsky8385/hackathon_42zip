@@ -110,7 +110,6 @@ const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMen
             this.projects.addMenuItem(item);
         }
     }
-    }
 });
 
 class Pingoose {
