@@ -27,10 +27,27 @@ const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMen
         box.add_child(this.count);
         this.add_child(box);
 
+        // ====================================================================
+        // Section A: Login Only View (로그인 풀렸을 때 오직 로그인 버튼 하나만 보임)
+        // ====================================================================
+        this.loginSection = new PopupMenu.PopupMenuSection();
+        this.loginButton = new PopupMenu.PopupMenuItem('인트라 로그인');
+        this.loginButton.label.add_style_class_name('pingoose-heading');
+        this.loginButton.connect('activate', () => {
+            if (this.onLogin) this.onLogin();
+        });
+        this.loginSection.addMenuItem(this.loginButton);
+        this.menu.addMenuItem(this.loginSection);
+
+        // ====================================================================
+        // Section B: Main Authenticated Content (로그인되었을 때만 표시)
+        // ====================================================================
+        this.contentSection = new PopupMenu.PopupMenuSection();
+
         // 1. Title
         const title = new PopupMenu.PopupMenuItem('Pingoose · 42 Intra', {reactive: false});
         title.label.add_style_class_name('pingoose-heading');
-        this.menu.addMenuItem(title);
+        this.contentSection.addMenuItem(title);
 
         // 2. Profile Box (Avatar + Name / ID)
         const profileItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
@@ -46,23 +63,23 @@ const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMen
         nameBox.add_child(this.profileLogin);
         profileBox.add_child(nameBox);
         profileItem.add_child(profileBox);
-        this.menu.addMenuItem(profileItem);
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this.contentSection.addMenuItem(profileItem);
+        this.contentSection.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         // 3. My Projects Section
         const projectsTitle = new PopupMenu.PopupMenuItem('My Projects', {reactive: false});
         projectsTitle.label.add_style_class_name('pingoose-heading');
-        this.menu.addMenuItem(projectsTitle);
+        this.contentSection.addMenuItem(projectsTitle);
         this.projects = new PopupMenu.PopupMenuSection();
         this.projects.addMenuItem(new PopupMenu.PopupMenuItem('Loading projects…', {reactive: false}));
-        this.menu.addMenuItem(this.projects);
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this.contentSection.addMenuItem(this.projects);
+        this.contentSection.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         // 4. Status Bar (10초마다 시간이 흐르는 라벨)
         this.status = new PopupMenu.PopupMenuItem('감지 시작 중…', {reactive: false});
         this.status.label.add_style_class_name('pingoose-status');
         this.status.label.clutter_text.line_wrap = true;
-        this.menu.addMenuItem(this.status);
+        this.contentSection.addMenuItem(this.status);
 
         // 5. Evaluation Cards Section
         this.cards = new PopupMenu.PopupMenuSection();
@@ -71,13 +88,29 @@ const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMen
         list.add_actor(this.cards.actor);
         const listItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         listItem.add_child(list);
-        this.menu.addMenuItem(listItem);
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this.contentSection.addMenuItem(listItem);
+        this.contentSection.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        this.menu.addMenuItem(this.contentSection);
+
+        // Action Section (점멸 설정, 알림 지우기, 로그아웃)
+        this.actionSection = new PopupMenu.PopupMenuSection();
+        this.menu.addMenuItem(this.actionSection);
 
         this.menu.connect('open-state-changed', (_menu, open) => {
             if (open) this.loadAvatarImage();
         });
-        this.loadAvatarImage();
+
+        // 기본적으로 로그인 필요 상태로 초기화
+        this.setLoggedIn(false);
+    }
+
+    setLoggedIn(loggedIn) {
+        this.loggedIn = loggedIn;
+        this.loginSection.actor.visible = !loggedIn;
+        this.contentSection.actor.visible = loggedIn;
+        this.actionSection.actor.visible = loggedIn;
+        this.count.text = loggedIn ? (this.notifCount ? String(this.notifCount) : '42') : 'Login';
     }
 
     loadAvatarImage() {
@@ -125,6 +158,17 @@ class Pingoose {
         this._lastFlash = -Infinity;
         this._settings = imports.misc.extensionUtils.getSettings();
         this._indicator = new Indicator();
+        this._indicator.onLogin = () => {
+            this._loggedOut = false;
+            try {
+                Gio.AppInfo.launch_default_for_uri('https://profile-v3.intra.42.fr/', global.create_app_launch_context(0, -1));
+            } catch (_) {}
+            this._refreshToken(() => {
+                this._pollScaleTeams();
+                this._pollProjects();
+                this._pollProfile();
+            });
+        };
         Main.panel.addToStatusArea(Me.uuid, this._indicator);
 
         this._notifications = [];
@@ -143,7 +187,15 @@ class Pingoose {
             return GLib.SOURCE_CONTINUE;
         });
 
-        this._indicator.menu.addAction('새로고침 (로그인 / 토큰 갱신)', () => {
+        // Action Section 내부 메뉴 구성 (로그인 성공 시에만 보임)
+        const addAction = (label, callback) => {
+            const item = new PopupMenu.PopupMenuItem(label);
+            item.connect('activate', callback);
+            this._indicator.actionSection.addMenuItem(item);
+            return item;
+        };
+
+        addAction('새로고침 (토큰 갱신)', () => {
             this._loggedOut = false;
             this._refreshToken(() => {
                 this._pollScaleTeams();
@@ -151,7 +203,7 @@ class Pingoose {
                 this._pollProfile();
             });
         });
-        this._indicator.menu.addAction('테스트 알림 보내기', () => this._sendTestNotification());
+        addAction('테스트 알림 보내기', () => this._sendTestNotification());
 
         const flashMenu = new PopupMenu.PopupSubMenuMenuItem('');
         const choices = [];
@@ -168,12 +220,13 @@ class Pingoose {
         };
         this._settingsChanged = this._settings.connect('changed::flash-count', syncFlashCount);
         syncFlashCount();
-        this._indicator.menu.addMenuItem(flashMenu);
-        this._indicator.menu.addAction('알림 지우기', () => {
+        this._indicator.actionSection.addMenuItem(flashMenu);
+
+        addAction('알림 지우기', () => {
             this._notifications = [];
             this._renderCards();
         });
-        this._indicator.menu.addAction('로그아웃', () => {
+        addAction('로그아웃', () => {
             this._logout();
         });
 
@@ -238,9 +291,11 @@ class Pingoose {
                     if (token && token.startsWith('eyJ')) {
                         this._auth = `Bearer ${token}`;
                         this._extractUserId(token);
+                        if (this._indicator) this._indicator.setLoggedIn(true);
                         if (callback) callback();
                     } else {
-                        if (this._indicator) this._indicator.status.label.text = '로그인 필요';
+                        this._auth = null;
+                        if (this._indicator) this._indicator.setLoggedIn(false);
                     }
                 } catch (_) {}
             });
@@ -373,15 +428,10 @@ class Pingoose {
             try { f.delete(null); } catch (_) {}
         }
 
-        // 2. UI 완전 초기화
+        // 2. UI 완전 초기화 (로그인 버튼 하나만 보이는 상태로 전환!)
         if (this._indicator) {
-            this._indicator.profileName.text = '로그인 필요';
-            this._indicator.profileLogin.text = '';
-            this._indicator.avatar.set_style('');
-            this._indicator.avatar.set_child(new St.Icon({icon_name: 'avatar-default-symbolic', icon_size: 36}));
-            this._indicator.status.label.text = '로그아웃됨 · 새로고침을 눌러 로그인';
+            this._indicator.setLoggedIn(false);
             this._indicator.updateProjects([]);
-            this._indicator.count.text = '42';
         }
         this._renderCards();
     }
@@ -439,7 +489,12 @@ class Pingoose {
     _renderCards() {
         const indicator = this._indicator;
         indicator.cards.removeAll();
-        indicator.count.text = this._notifications.length ? String(this._notifications.length) : '42';
+        indicator.notifCount = this._notifications.length;
+        if (indicator.loggedIn) {
+            indicator.count.text = this._notifications.length ? String(this._notifications.length) : '42';
+        } else {
+            indicator.count.text = 'Login';
+        }
         if (!this._notifications.length) {
             indicator.cards.addMenuItem(new PopupMenu.PopupMenuItem('대기 중인 평가가 없습니다.', {reactive: false}));
             return;
