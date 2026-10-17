@@ -1,18 +1,12 @@
-.pingoose-count { margin-left: 5px; font-size: 0.85em; }
-.pingoose-heading { font-weight: bold; }
-.pingoose-list { width: 370px; max-height: 400px; }
-.pingoose-status { color: #b8b8b8; max-width: 360px; }
-.pingoose-card {
-    width: 340px;
-    padding: 12px;
-    spacing: 6px;
-    border-radius: 10px;
-    background-color: rgba(255, 255, 255, 0.07);
+.pingoose-count {
+    margin-left: 5px;
+    font-size: 0.85em;
 }
-.pingoose-card-title { font-weight: bold; color: #85d6cb; }
-.pingoose-card-body { max-width: 316px; }
-.pingoose-card-time { font-size: 0.8em; color: #b8b8b8; }
-.pingoose-profile-box { padding: 6px 12px; }
+
+.pingoose-profile-box {
+    padding: 8px 12px;
+}
+
 .pingoose-avatar {
     width: 48px;
     height: 48px;
@@ -20,9 +14,62 @@
     background-size: cover;
     background-position: center;
 }
-.pingoose-profile-name { font-weight: bold; font-size: 1.05em; }
-.pingoose-profile-login { color: #888888; font-size: 0.9em; }
-.pingoose-project-item { font-size: 0.95em; }
+
+.pingoose-profile-name {
+    font-weight: bold;
+    font-size: 1.05em;
+    margin-left: 12px;
+}
+
+.pingoose-profile-login {
+    color: #888888;
+    font-size: 0.9em;
+    margin-left: 12px;
+}
+
+.pingoose-heading {
+    font-weight: bold;
+    color: #aaaaaa;
+    padding: 6px 14px 2px 14px;
+}
+
+.pingoose-project-item {
+    font-size: 0.95em;
+    padding: 6px 14px;
+}
+
+.pingoose-list {
+    width: 370px;
+    max-height: 400px;
+}
+
+.pingoose-status {
+    color: #b8b8b8;
+    max-width: 360px;
+}
+
+.pingoose-card {
+    width: 340px;
+    padding: 12px;
+    spacing: 6px;
+    border-radius: 10px;
+    background-color: rgba(255, 255, 255, 0.07);
+}
+
+.pingoose-card-title {
+    font-weight: bold;
+    color: #85d6cb;
+}
+
+.pingoose-card-body {
+    max-width: 316px;
+}
+
+.pingoose-card-time {
+    font-size: 0.8em;
+    color: #b8b8b8;
+}
+
 .pingoose-flash {
     background-color: transparent;
     border: 5px solid rgba(133, 214, 203, 0.75);
