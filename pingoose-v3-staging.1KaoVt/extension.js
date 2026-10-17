@@ -14,6 +14,23 @@ const SCALE_TEAMS_URL = 'https://intrapy.intra.42.fr/api/v1/users/me/scale_teams
 const USER_ME_URL = 'https://intrapy.intra.42.fr/api/v1/users/me';
 const ORIGIN = 'https://profile-v3.intra.42.fr';
 
+function formatLocalTime(isoString) {
+    if (!isoString || typeof isoString !== 'string') return '';
+    try {
+        const hasTz = isoString.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(isoString);
+        const parsedIso = hasTz ? isoString : `${isoString}Z`;
+        const d = new Date(parsedIso);
+        if (isNaN(d.getTime())) return isoString.replace('T', ' ').slice(5, 16);
+        const month = String(d.getMonth() + 1).padStart(2, '0');
+        const day = String(d.getDate()).padStart(2, '0');
+        const hours = String(d.getHours()).padStart(2, '0');
+        const mins = String(d.getMinutes()).padStart(2, '0');
+        return `${month}/${day} ${hours}:${mins}`;
+    } catch (_) {
+        return isoString.replace('T', ' ').slice(5, 16);
+    }
+}
+
 const now = () => GLib.get_monotonic_time() / 1000000;
 
 const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMenu.Button {
@@ -415,8 +432,8 @@ class Pingoose {
                     if (!this._seenIds.has(id)) {
                         this._seenIds.add(id);
                         const proj = item.project_name || '평가';
-                        const time = (item.begin_at || '').replace('T', ' ').slice(5, 16);
-                        this._addNotification(`새 평가 예약: ${proj} (${time})`);
+                        const time = formatLocalTime(item.begin_at);
+                        this._addNotification(`새 평가: ${proj} (${time})`);
                     }
                 }
             }

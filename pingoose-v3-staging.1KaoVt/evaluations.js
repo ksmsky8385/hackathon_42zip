@@ -69,9 +69,11 @@ function retryAfter(value, now = Date.now()) {
 }
 
 function notification(row) {
-    const date = new Date(row.begin);
+    const begin = row.begin;
+    const hasTz = typeof begin === 'string' && (begin.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(begin));
+    const date = new Date(hasTz ? begin : `${begin}Z`);
     const pad = value => String(value).padStart(2, '0');
-    const when = `${date.getMonth() + 1}/${date.getDate()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    const when = `${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
     const project = row.project.replace(/[\x00-\x1f\x7f]/g, ' ').trim();
     return {type: 'notification', id: `intrapy:${row.id}`,
         body: `시작 ${when}${project ? ` · ${project}` : ''}\n평가 ${row.id}`};
