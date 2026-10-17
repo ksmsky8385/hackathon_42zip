@@ -244,9 +244,12 @@ var ChatService = class ChatService {
             return {error: 'invalid'};
         }
         conv.request = false;
-        conv._input = input;
+        // Only the attempt started here reports open-failed, and never before open() returns.
+        conv._opening = input;
         this._changed(conv);
-        if (!this._sender(conv)) this._dial(conv);
+        this._timeout(0, () => {
+            if (this._alive(conv) && !this._sender(conv)) this._dial(conv);
+        });
         return {key: conv.key};
     }
 
@@ -334,7 +337,7 @@ var ChatService = class ChatService {
         conv = {key, kind, trust: kind === 'login' ? 'checking' : kind === 'local' ? 'local' : 'seat',
             login: null, claimedLogin: null, name: null, avatar: null, seat: null, online: false, request: false,
             unread: 0, lastActivity: Date.now(), history: [],
-            _conns: [], _outbox: [], _seen: [], _dialing: false, _retry: 0, _input: null, ...fields};
+            _conns: [], _outbox: [], _seen: [], _dialing: false, _retry: 0, _opening: null, ...fields};
         this._convs.set(key, conv);
         return conv;
     }
@@ -583,11 +586,16 @@ var ChatService = class ChatService {
 
     _gateFailed(conv, reason) {
         const login = conv.key;
+        const opening = conv._opening;
+        conv._opening = null;
+        const report = why => {
+            if (opening !== null) this.emit('open-failed', opening, why);
+        };
         if (reason === 'rate-limited' || reason === 'timeout' || reason === 'login-needed') {
             this._setTrust(conv, 'waiting');
             for (const entry of conv._outbox) this._setEntry(conv, entry, 'waiting');
             if (reason === 'login-needed') this._entry(conv, 'sys', '인트라 로그인이 필요해요', null);
-            if (reason !== 'timeout') this.emit('open-failed', conv._input ?? login, reason);
+            if (reason !== 'timeout') report(reason);
             if (conv._outbox.length && reason !== 'login-needed')
                 conv._retry = this._timeout(WAITING_RETRY, () => { conv._retry = 0; if (conv._outbox.length) this._dial(conv); });
             return;
@@ -596,12 +604,12 @@ var ChatService = class ChatService {
         if (reason === 'absent') {
             // Messages stay queued until the next attempt.
             this._entry(conv, 'sys', `@${login} 님은 지금 클러스터에 없어요`, null);
-            this.emit('open-failed', conv._input ?? login, 'absent');
+            report('absent');
             return;
         }
         if (reason === 'not-found') {
             this._entry(conv, 'sys', `@${login}를 찾을 수 없어요`, null);
-            this.emit('open-failed', conv._input ?? login, 'not-found');
+            report('not-found');
         } else if (reason === 'unreachable') {
             this._entry(conv, 'sys', '자리에 없거나 Pingoose가 꺼져 있어요', null);
         }
@@ -971,6 +979,7 @@ var ChatService = class ChatService {
         conn.verified = true;
         this._arm(conn, this._idle(conn));
         const conv = this._conversation(result.login, 'login');
+        conv._opening = null;
         conv.trust = 'match';
         conv.login = result.login;
         conv.name = result.name;

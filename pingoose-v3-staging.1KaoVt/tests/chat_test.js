@@ -749,6 +749,21 @@ test('open: unknown login and absent login report open-failed', async () => {
     assert(f.chat.conversation('away').trust === 'absent', 'absent trust');
 });
 
+test('open: open-failed is never emitted inside open(), and only for open()', async () => {
+    const f = fixture({listen: false});
+    f.seats.away = null;
+    const failures = () => f.events.filter(([signal]) => signal === 'open-failed').length;
+    f.chat.open('away');
+    assert(failures() === 0, 'not inside open()');
+    await until(() => failures() === 1, 'first failure');
+    f.chat.open('away');                // Cached now: still must not fire inside open().
+    assert(failures() === 1, 'cached failure not inside open()');
+    await until(() => failures() === 2, 'second failure');
+    f.chat.send('away', 'queued');      // A send-triggered retry is not an open.
+    await sleep(300);
+    assert(failures() === 2, `send() does not report open-failed (${failures()})`);
+});
+
 test('lookup: concurrent requests are merged and successes cached for 60s', async () => {
     const f = fixture({listen: false});
     f.manual = true;
