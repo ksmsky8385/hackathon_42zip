@@ -606,7 +606,7 @@ class Pingoose {
         this._notifications.unshift({id: message.id, body: message.body,
             test: message.test === true, category: message.category,
             unread: !this._indicator.menu.isOpen || this._settingsVisible, time: GLib.DateTime.new_now_local().format('%H:%M')});
-        this._notifications.length = Math.min(this._notifications.length, 10);
+        this._notifications.length = Math.min(this._notifications.length, 100);
         this._renderCards();
         this._showBanner(message);
         this._flashScreen();
@@ -750,7 +750,7 @@ class Pingoose {
         const feedback = (this._evaluations || []).filter(row => Date.parse(row.begin) <= Date.now()).length +
             (this._agenda || []).filter(row => row.feedback).length;
         const unread = this._unreadIds?.size ?? (this._notifications || []).filter(row => row.unread).length;
-        const badge = count => count > 10 ? '10+' : String(count);
+        const badge = count => count > 5 ? '5+' : String(count);
         if (feedback) indicator.count.text = `Feedback ${badge(feedback)}`;
         else if (unread) indicator.count.text = `New ${badge(unread)}`;
         else if (indicator.profileReady) indicator.count.text = '42';
