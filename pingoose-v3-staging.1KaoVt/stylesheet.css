@@ -18,7 +18,7 @@
     border-radius: 14px;
 }
 
-.pingoose-profile { padding: 0 0 12px; spacing: 12px; }
+.pingoose-profile { padding: 0 0 8px; spacing: 10px; }
 .pingoose-identity { spacing: 14px; }
 .pingoose-avatar { border-radius: 10px; background-color: rgba(255,255,255,0.08); }
 .pingoose-profile-name { font-size: 1.28em; font-weight: bold; }
@@ -57,7 +57,7 @@
 .pingoose-card-row { padding: 5px 16px 5px 0; }
 .pingoose-list StScrollBar { min-width: 8px; }
 
-.pingoose-dark .popup-menu-content, .pingoose-light .popup-menu-content { width: 460px; min-width: 460px; max-width: 460px; padding-left: 0; padding-right: 0; }
+.pingoose-dark .popup-menu-content, .pingoose-light .popup-menu-content { width: 460px; min-width: 460px; max-width: 460px; padding-left: 0; padding-right: 0; padding-top: 2px; }
 .pingoose-study-row { spacing: 24px; padding: 6px 0; }
 .pingoose-study-value { font-weight: bold; }
 
@@ -113,10 +113,10 @@
 
 .pingoose-profile-header { spacing: 10px; }
 
-.pingoose-toolbar { padding: 2px 12px 0; spacing: 0; }
+.pingoose-toolbar { padding: 0 16px 0; margin-top: -4px; margin-bottom: -8px; spacing: 0; }
 .pingoose-list-container, .pingoose-scroll-container { padding-left: 24px; padding-right: 0; }
 
 .pingoose-profile-header { padding-right: 24px; }
 .pingoose-profile-login { font-size: 0.95em; }
 
-.pingoose-profile-container { padding-top: 0; }
+.pingoose-profile-container { padding-top: 0; margin-top: 0; }
