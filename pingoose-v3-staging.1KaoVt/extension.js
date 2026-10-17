@@ -405,23 +405,89 @@ class Pingoose {
         };
         const keepOpenAction = (label, action) => {
             const item = new PopupMenu.PopupMenuItem(label);
-            // Normal PopupMenuItem activation closes the parent menu. These
-            // controls switch pages in place, including keyboard activation.
             item.activate = () => action();
             settings.addMenuItem(item);
             return item;
         };
-        keepOpenAction('‹ Back', () => showSettings(false));
-        settings.addMenuItem(new PopupMenu.PopupMenuItem('Settings', {reactive: false}));
+        const backBtn = keepOpenAction('‹ Back', () => showSettings(false));
+        const settingsTitle = new PopupMenu.PopupMenuItem('Settings', {reactive: false});
+        settings.addMenuItem(settingsTitle);
         const dark = keepOpenAction('Dark Mode', () => { this._settings.set_string('theme', 'dark'); });
         const light = keepOpenAction('Light Mode', () => { this._settings.set_string('theme', 'light'); });
-        settings.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        const sep1 = new PopupMenu.PopupSeparatorMenuItem();
+        settings.addMenuItem(sep1);
         settings.addMenuItem(this._flashMenu);
         const devFile = Gio.File.new_for_path(`${Me.path}/devOptions.js`);
         if (devFile.query_exists(null)) Me.imports.devOptions.addOptions(settings, () => this._send('test'));
-        settings.addAction('Logout Intra', () => {
-            this._promptLogoutWithSlotCheck(showSettings);
+        const logoutBtn = keepOpenAction('Logout Intra', () => {
+            this._promptLogoutWithSlotCheck(showSlotConfirmation);
         });
+        logoutBtn.label.set_style('color: #ff6464; font-weight: bold;');
+
+        // Slot confirmation view embedded inside Settings
+        const slotBox = new St.BoxLayout({vertical: true, style_class: 'pingoose-card', style: 'padding: 14px; spacing: 8px;'});
+        const slotBoxItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        slotBoxItem.add_child(slotBox);
+        slotBoxItem.actor.visible = false;
+        settings.addMenuItem(slotBoxItem);
+
+        const slotCloseBtn = keepOpenAction('모든 슬롯 닫고 로그아웃', () => {});
+        slotCloseBtn.label.set_style('color: #ff6464; font-weight: bold;');
+        slotCloseBtn.actor.visible = false;
+
+        const slotKeepBtn = keepOpenAction('슬롯 유지하고 로그아웃', () => {});
+        slotKeepBtn.actor.visible = false;
+
+        const slotCancelBtn = keepOpenAction('취소 (돌아가기)', () => {});
+        slotCancelBtn.actor.visible = false;
+
+        const standardSettingsActors = [backBtn.actor, settingsTitle.actor, dark.actor, light.actor, sep1.actor, this._flashMenu.actor, logoutBtn.actor];
+
+        const showSlotConfirmation = openSlots => {
+            for (const actor of standardSettingsActors) actor.visible = false;
+            slotBox.remove_all_children();
+            slotBox.add_child(new St.Label({
+                text: `⚠️ 열려 있는 슬롯 ${openSlots.length}개 감지!`,
+                style: 'color: #ff6464; font-weight: bold; font-size: 1.05em;'
+            }));
+            slotBox.add_child(new St.Label({
+                text: '퇴실 후 노쇼(No-show) 패널티를 방지하기 위해 슬롯을 닫으시겠습니까?',
+                style: 'font-size: 0.9em;'
+            }));
+            for (const slot of openSlots.slice(0, 5)) {
+                slotBox.add_child(new St.Label({
+                    text: `• ${slot.timeText}`,
+                    style: 'color: #85d6cb; font-size: 0.85em; font-weight: bold;'
+                }));
+            }
+            slotBoxItem.actor.visible = true;
+
+            slotCloseBtn.activate = () => {
+                slotBox.remove_all_children();
+                slotBox.add_child(new St.Label({text: '슬롯 닫는 중…', style: 'color: #85d6cb; font-weight: bold;'}));
+                this._slotsService.closeAllSlots(openSlots, (ok, count) => {
+                    Main.notify('Pingoose', `평가 슬롯 ${count}개를 모두 닫고 안전하게 로그아웃했습니다.`);
+                    this._send('logout');
+                    showSettings(false);
+                });
+            };
+            slotCloseBtn.actor.visible = true;
+
+            slotKeepBtn.activate = () => {
+                this._send('logout');
+                showSettings(false);
+            };
+            slotKeepBtn.actor.visible = true;
+
+            slotCancelBtn.activate = () => {
+                slotBoxItem.actor.visible = false;
+                slotCloseBtn.actor.visible = false;
+                slotKeepBtn.actor.visible = false;
+                slotCancelBtn.actor.visible = false;
+                for (const actor of standardSettingsActors) actor.visible = true;
+            };
+            slotCancelBtn.actor.visible = true;
+        };
         const sync = () => {
             const theme = this._settings.get_string('theme');
             indicator.menu.actor.remove_style_class_name('pingoose-dark');
@@ -445,82 +511,17 @@ class Pingoose {
         showSettings(false);
     }
 
-    _promptLogoutWithSlotCheck(showSettings) {
+    _promptLogoutWithSlotCheck(showSlotConfirmation) {
         if (!this._slotsService) {
             this._slotsService = new SlotsService();
         }
         this._slotsService.fetchOpenSlots((code, openSlots) => {
             if (!openSlots || !openSlots.length) {
                 this._send('logout');
-                if (showSettings) showSettings(false);
                 return;
             }
-            this._showSlotConfirmation(openSlots, showSettings);
+            if (showSlotConfirmation) showSlotConfirmation(openSlots);
         });
-    }
-
-    _showSlotConfirmation(openSlots, showSettings) {
-        const indicator = this._indicator;
-        if (showSettings) showSettings(false);
-
-        const mainItems = indicator.menu._getMenuItems();
-        for (const item of mainItems) item.actor.visible = false;
-
-        if (!this._slotSection) {
-            this._slotSection = new PopupMenu.PopupMenuSection();
-            indicator.menu.addMenuItem(this._slotSection);
-        }
-        this._slotSection.removeAll();
-        this._slotSection.actor.visible = true;
-
-        const title = new PopupMenu.PopupMenuItem('⚠️ 퇴실 전 열린 슬롯 확인', {reactive: false});
-        title.label.add_style_class_name('pingoose-heading');
-        title.label.set_style('color: #ff6464; font-weight: bold;');
-        this._slotSection.addMenuItem(title);
-
-        const infoItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
-        const infoBox = new St.BoxLayout({vertical: true, style_class: 'pingoose-card', style: 'padding: 12px; spacing: 6px;'});
-        infoBox.add_child(new St.Label({
-            text: `열려 있는 슬롯 ${openSlots.length}개가 감지되었습니다.\n퇴실 후 노쇼(No-show) 패널티를 방지하기 위해 슬롯을 닫으시겠습니까?`,
-            style: 'font-size: 0.9em; line-height: 1.4;'
-        }));
-        for (const slot of openSlots.slice(0, 5)) {
-            infoBox.add_child(new St.Label({
-                text: `• ${slot.timeText}`,
-                style: 'color: #85d6cb; font-size: 0.85em; font-weight: bold;'
-            }));
-        }
-        infoItem.add_child(infoBox);
-        this._slotSection.addMenuItem(infoItem);
-        this._slotSection.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-
-        // 버튼 1: 모든 슬롯 닫고 로그아웃
-        const closeAndLogout = new PopupMenu.PopupMenuItem('모든 슬롯 닫고 로그아웃');
-        closeAndLogout.label.set_style('color: #ff6464; font-weight: bold;');
-        closeAndLogout.connect('activate', () => {
-            this._slotSection.actor.visible = false;
-            this._slotsService.closeAllSlots(openSlots, (ok, count) => {
-                Main.notify('Pingoose', `평가 슬롯 ${count}개를 모두 닫고 안전하게 로그아웃했습니다.`);
-                this._send('logout');
-            });
-        });
-        this._slotSection.addMenuItem(closeAndLogout);
-
-        // 버튼 2: 슬롯 유지하고 로그아웃
-        const keepAndLogout = new PopupMenu.PopupMenuItem('슬롯 유지하고 로그아웃');
-        keepAndLogout.connect('activate', () => {
-            this._slotSection.actor.visible = false;
-            this._send('logout');
-        });
-        this._slotSection.addMenuItem(keepAndLogout);
-
-        // 버튼 3: 취소
-        const cancel = new PopupMenu.PopupMenuItem('취소 (돌아가기)');
-        cancel.connect('activate', () => {
-            this._slotSection.actor.visible = false;
-            for (const item of mainItems) item.actor.visible = true;
-        });
-        this._slotSection.addMenuItem(cancel);
     }
 
     _clearProfile() {
