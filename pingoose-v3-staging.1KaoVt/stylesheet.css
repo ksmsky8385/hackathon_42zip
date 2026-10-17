@@ -12,6 +12,17 @@
 .pingoose-card-title { font-weight: bold; color: #85d6cb; }
 .pingoose-card-body { max-width: 316px; }
 .pingoose-card-time { font-size: 0.8em; color: #b8b8b8; }
+.pingoose-profile-box { padding: 6px 12px; }
+.pingoose-avatar {
+    width: 48px;
+    height: 48px;
+    border-radius: 24px;
+    background-size: cover;
+    background-position: center;
+}
+.pingoose-profile-name { font-weight: bold; font-size: 1.05em; }
+.pingoose-profile-login { color: #888888; font-size: 0.9em; }
+.pingoose-project-item { font-size: 0.95em; }
 .pingoose-flash {
     background-color: transparent;
     border: 5px solid rgba(133, 214, 203, 0.75);

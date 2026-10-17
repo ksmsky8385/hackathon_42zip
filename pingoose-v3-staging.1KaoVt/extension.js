@@ -34,6 +34,33 @@ const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMen
         const title = new PopupMenu.PopupMenuItem('Pingoose · 평가 알림', {reactive: false});
         title.label.add_style_class_name('pingoose-heading');
         this.menu.addMenuItem(title);
+
+        // Profile Box (Avatar + Name / ID)
+        const profileItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        const profileBox = new St.BoxLayout({style_class: 'pingoose-profile-box'});
+        this.avatar = new St.Bin({width: 48, height: 48, y_align: Clutter.ActorAlign.CENTER, style_class: 'pingoose-avatar'});
+        this.avatar.set_child(new St.Icon({icon_name: 'avatar-default-symbolic', icon_size: 36}));
+        profileBox.add_child(this.avatar);
+
+        const nameBox = new St.BoxLayout({vertical: true, y_align: Clutter.ActorAlign.CENTER});
+        this.profileName = new St.Label({text: GLib.get_user_name(), style_class: 'pingoose-profile-name'});
+        this.profileLogin = new St.Label({text: `@${GLib.get_user_name()}`, style_class: 'pingoose-profile-login'});
+        nameBox.add_child(this.profileName);
+        nameBox.add_child(this.profileLogin);
+        profileBox.add_child(nameBox);
+        profileItem.add_child(profileBox);
+        this.menu.addMenuItem(profileItem);
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        // My Projects Section
+        const projectsTitle = new PopupMenu.PopupMenuItem('My Projects', {reactive: false});
+        projectsTitle.label.add_style_class_name('pingoose-heading');
+        this.menu.addMenuItem(projectsTitle);
+        this.projects = new PopupMenu.PopupMenuSection();
+        this.projects.addMenuItem(new PopupMenu.PopupMenuItem('Loading projects…', {reactive: false}));
+        this.menu.addMenuItem(this.projects);
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
         this.status = new PopupMenu.PopupMenuItem('인트라 v3 감지 시작 중…', {reactive: false});
         this.status.label.add_style_class_name('pingoose-status');
         this.status.label.clutter_text.line_wrap = true;
@@ -46,6 +73,43 @@ const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMen
         listItem.add_child(list);
         this.menu.addMenuItem(listItem);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        this.menu.connect('open-state-changed', (_menu, open) => {
+            if (open) this.loadAvatarImage();
+        });
+        this.loadAvatarImage();
+    }
+
+    loadAvatarImage() {
+        const avatarFile = Gio.File.new_for_path(GLib.build_filenamev([
+            GLib.get_user_state_dir(), 'pingoose', 'profile-avatar']));
+        if (avatarFile.query_exists(null)) {
+            this.avatar.set_child(null);
+            this.avatar.set_style(`background-image: url("${avatarFile.get_uri()}"); background-size: cover; border-radius: 24px;`);
+        }
+    }
+
+    updateProjects(projects) {
+        this.projects.removeAll();
+        if (!Array.isArray(projects) || !projects.length) {
+            this.projects.addMenuItem(new PopupMenu.PopupMenuItem('No active projects.', {reactive: false}));
+            return;
+        }
+        for (const project of projects) {
+            const name = project.name || project.project_name || '';
+            const slug = project.slug || project.project_slug || '';
+            if (!name) continue;
+            const item = new PopupMenu.PopupMenuItem(name);
+            item.label.add_style_class_name('pingoose-project-item');
+            item.connect('activate', () => {
+                const login = GLib.get_user_name();
+                const url = `https://projects.intra.42.fr/${slug}/${login}`;
+                try { Gio.AppInfo.launch_default_for_uri(url, global.create_app_launch_context(0, -1)); }
+                catch (_) {}
+            });
+            this.projects.addMenuItem(item);
+        }
+    }
     }
 });
 
@@ -159,6 +223,20 @@ class Pingoose {
     _message(message) {
         if (!message || typeof message !== 'object')
             return;
+        if (message.type === 'profile-projects') {
+            this._indicator.updateProjects(message.projects);
+            return;
+        }
+        if (message.type === 'profile-avatar') {
+            this._indicator.loadAvatarImage();
+            return;
+        }
+        if (message.type === 'profile') {
+            if (message.name) this._indicator.profileName.text = message.name;
+            if (message.login) this._indicator.profileLogin.text = `@${message.login}`;
+            this._indicator.loadAvatarImage();
+            return;
+        }
         if (message.type === 'status' && Object.prototype.hasOwnProperty.call(STATUS, message.state)) {
             this._workerStatus = message.state;
             let status = STATUS[message.state];

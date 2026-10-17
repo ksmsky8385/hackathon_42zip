@@ -9,6 +9,7 @@ imports.searchPath.unshift(GLib.path_get_dirname(System.programPath));
 const Model = imports.evaluations;
 const HOME = 'https://profile-v3.intra.42.fr/';
 const ENDPOINT = 'https://intrapy.intra.42.fr/api/v1/users/me/scale_teams';
+const USER_ME_ENDPOINT = 'https://intrapy.intra.42.fr/api/v1/users/me';
 // Summary is also requested when the user hides the evaluations widget.
 const AUTH_REQUESTS = [ENDPOINT, 'https://intrapy.intra.42.fr/api/v1/users/me/summary'];
 const TEST = ARGV.includes('--self-test');
@@ -68,8 +69,11 @@ function allowedURI(uri) {
 class Worker {
     constructor() {
         this.login = GLib.get_user_name();
+        this.userId = '253333';
         this.auth = null;
         this.pending = null;
+        this.pendingProjects = false;
+        this.nextProjectsPoll = 0;
         this.nextPoll = Infinity;
         this.notBefore = 0;
         this.reloadAt = Infinity;
@@ -194,10 +198,13 @@ class Worker {
         const payload = header.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
         const claims = JSON.parse(ByteArray.toString(GLib.base64_decode(payload + '='.repeat((4 - payload.length % 4) % 4))));
         const info = Model.claimsInfo(claims, this.login);
+        if (claims.user_id) this.userId = String(claims.user_id);
         if (this.auth?.header === header) return;
-        this.auth = {...info, header}; // Only this helper's memory; never emit or persist headers/claims.
+        this.auth = {...info, header, userId: this.userId}; // Only this helper's memory; never emit or persist headers/claims.
         if (this.nextPoll === Infinity) this.nextPoll = now() + 1;
+        this.nextProjectsPoll = now() + 1;
         this.reloadAt = Infinity;
+        this.fetchUserData(this.auth);
     }
 
     readState() {
@@ -266,6 +273,7 @@ class Worker {
             this.view.load_uri(HOME);
         }
         if (this.auth && !this.pending && now() >= this.nextPoll) this.poll();
+        if (this.auth && !this.pendingProjects && now() >= this.nextProjectsPoll) this.pollProjects();
         if (!this.auth && !this.view.is_loading && now() - this.lastPageLoad > 30 && this.reloadAt === Infinity) {
             if (!this.tryPythonRefresh()) {
                 status('login-needed');
@@ -331,6 +339,84 @@ class Worker {
                 });
                 read();
             } catch (_) { finish(null, 'network-error'); }
+        });
+    }
+
+    pollProjects() {
+        if (!this.auth || this.pendingProjects) return;
+        this.pendingProjects = true;
+        this.nextProjectsPoll = now() + 20; // 20초마다 ongoing projects 갱신
+        const identity = this.auth;
+        const userId = identity.userId || this.userId || '253333';
+        const url = `https://intrapy.intra.42.fr/api/v1/users/${userId}/projects/ongoing?cursus_id=21`;
+
+        const message = Soup.Message.new('GET', url);
+        message.set_flags(Soup.MessageFlags.NO_REDIRECT);
+        message.request_headers.append('Authorization', identity.header);
+        message.request_headers.append('Content-Type', 'application/json');
+        message.request_headers.append('Origin', 'https://profile-v3.intra.42.fr');
+        message.request_headers.append('Referer', 'https://profile-v3.intra.42.fr/');
+
+        const cancel = new Gio.Cancellable();
+        const timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 10, () => {
+            this.pendingProjects = false;
+            cancel.cancel();
+            return GLib.SOURCE_REMOVE;
+        });
+
+        this.session.send_async(message, cancel, (session, result) => {
+            this.pendingProjects = false;
+            GLib.source_remove(timeoutId);
+            if (stopped || this.auth !== identity) return;
+            try {
+                const stream = session.send_finish(result);
+                if (message.status_code === 200) {
+                    const bytes = stream.read_bytes(65536, null).get_data();
+                    if (bytes && bytes.length) {
+                        const json = JSON.parse(ByteArray.toString(bytes));
+                        if (Array.isArray(json)) {
+                            const projects = json.map(item => ({
+                                name: item.project_name || item.name || '',
+                                slug: item.project_slug || item.slug || ''
+                            })).filter(p => p.name);
+                            emit({
+                                type: 'profile-projects',
+                                login: identity.login,
+                                projects: projects
+                            });
+                        }
+                    }
+                }
+            } catch (_) {}
+        });
+    }
+
+    fetchUserData(identity) {
+        const message = Soup.Message.new('GET', USER_ME_ENDPOINT);
+        message.set_flags(Soup.MessageFlags.NO_REDIRECT);
+        message.request_headers.append('Authorization', identity.header);
+        message.request_headers.append('Content-Type', 'application/json');
+        message.request_headers.append('Origin', 'https://profile-v3.intra.42.fr');
+        message.request_headers.append('Referer', 'https://profile-v3.intra.42.fr/');
+
+        this.session.send_async(message, null, (session, result) => {
+            if (stopped || this.auth !== identity) return;
+            try {
+                const stream = session.send_finish(result);
+                if (message.status_code === 200) {
+                    const bytes = stream.read_bytes(65536, null).get_data();
+                    if (bytes && bytes.length) {
+                        const u = JSON.parse(ByteArray.toString(bytes));
+                        const fullName = `${u.first_name || ''} ${u.last_name || ''}`.trim();
+                        emit({
+                            type: 'profile',
+                            name: fullName || identity.login,
+                            login: identity.login
+                        });
+                        emit({type: 'profile-avatar'});
+                    }
+                }
+            } catch (_) {}
         });
     }
 
