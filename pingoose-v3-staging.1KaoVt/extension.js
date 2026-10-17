@@ -1,20 +1,20 @@
-const {Clutter, Gio, GLib, GObject, Pango, St} = imports.gi;
+/**
+ * Pingoose GNOME Extension (RunCat Pattern - Single Process In-Line Timers).
+ * No subprocess pipe bottlenecks. Guaranteed GLib.timeout_add_seconds execution.
+ */
+
+const {Clutter, Gio, GLib, GObject, Pango, St, Soup} = imports.gi;
 const Main = imports.ui.main;
 const PanelMenu = imports.ui.panelMenu;
 const PopupMenu = imports.ui.popupMenu;
 const Me = imports.misc.extensionUtils.getCurrentExtension();
 const ByteArray = imports.byteArray;
 
-const STATUS = {
-    loading: '인트라 v3 연결 · 토큰 확인 중…',
-    watching: '인트라 v3 · 10초마다 평가 조회 중',
-    'login-needed': '인트라 로그인 필요',
-    'auth-error': '인증 갱신 대기 중…',
-    'permission-error': 'API 권한 오류',
-    'rate-limit': 'API 호출 한도 도달',
-    'network-error': '네트워크 연결 대기 중',
-    'api-error': 'API 요청 오류',
-};
+const SCALE_TEAMS_URL = 'https://intrapy.intra.42.fr/api/v1/users/me/scale_teams';
+const USER_ME_URL = 'https://intrapy.intra.42.fr/api/v1/users/me';
+const ORIGIN = 'https://profile-v3.intra.42.fr';
+
+const now = () => GLib.get_monotonic_time() / 1000000;
 
 const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMenu.Button {
     _init() {
@@ -58,7 +58,7 @@ const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMen
         this.menu.addMenuItem(this.projects);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        // 4. Status Bar (시간이 흐르는 라벨)
+        // 4. Status Bar (10초마다 시간이 흐르는 라벨)
         this.status = new PopupMenu.PopupMenuItem('감지 시작 중…', {reactive: false});
         this.status.label.add_style_class_name('pingoose-status');
         this.status.label.clutter_text.line_wrap = true;
@@ -82,8 +82,8 @@ const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMen
 
     loadAvatarImage() {
         const candidates = [
-            GLib.build_filenamev([GLib.get_user_state_dir(), 'pingoose', 'profile-avatar']),
             GLib.build_filenamev([GLib.get_user_state_dir(), 'pingoose', 'profile-avatar.jpg']),
+            GLib.build_filenamev([GLib.get_user_state_dir(), 'pingoose', 'profile-avatar']),
         ];
         for (const path of candidates) {
             const avatarFile = Gio.File.new_for_path(path);
@@ -124,19 +124,26 @@ class Pingoose {
         this._flashTimer = 0;
         this._lastFlash = -Infinity;
         this._settings = imports.misc.extensionUtils.getSettings();
-        this._notificationSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.notifications'});
         this._indicator = new Indicator();
         Main.panel.addToStatusArea(Me.uuid, this._indicator);
 
-        this._cancel = new Gio.Cancellable();
-        this._commands = [];
-        this._writing = false;
         this._notifications = [];
-        this._workerStatus = null;
-        this._respawnTimer = 0;
+        this._auth = null;
+        this._userId = '253333';
+        this._seenIds = new Set();
 
-        this._indicator.menu.addAction('새로고침 (토큰 재발급)', () => this._send('refresh'));
-        this._indicator.menu.addAction('테스트 알림 보내기', () => this._send('test'));
+        // HTTP Session
+        this._session = new Soup.Session({timeout: 10, ssl_strict: true, user_agent: 'Pingoose/4'});
+
+        // RunCat Pattern: GLib.timeout_add_seconds on GNOME Shell Main Loop
+        this._pulseCounter = 0;
+        this._pollTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 10, () => {
+            this._onTimerTick();
+            return GLib.SOURCE_CONTINUE;
+        });
+
+        this._indicator.menu.addAction('새로고침 (토큰 재발급)', () => this._refreshToken());
+        this._indicator.menu.addAction('테스트 알림 보내기', () => this._sendTestNotification());
 
         const flashMenu = new PopupMenu.PopupSubMenuMenuItem('');
         const choices = [];
@@ -160,128 +167,192 @@ class Pingoose {
         });
 
         this._renderCards();
-        this._startWorker();
+
+        // Initial token acquisition & immediate fetch
+        this._refreshToken(() => {
+            this._pollScaleTeams();
+            this._pollProjects();
+            this._pollProfile();
+        });
     }
 
-    _startWorker() {
-        if (this._respawnTimer) {
-            GLib.source_remove(this._respawnTimer);
-            this._respawnTimer = 0;
+    _onTimerTick() {
+        this._pulseCounter++;
+
+        // 1. 매 10초마다: 평가 감시 및 상단 바 시계(초) 흐름 갱신!
+        this._pollScaleTeams();
+
+        // 2. 매 20초마다 (2주기마다): 진행 중인 과제 갱신!
+        if (this._pulseCounter % 2 === 0) {
+            this._pollProjects();
         }
 
-        const workerScript = GLib.file_test(`${Me.path}/worker.js`, GLib.FileTest.EXISTS) ?
-            `${Me.path}/worker.js` : `${Me.path}/webview.js`;
+        // 3. 매 30초마다 (3주기마다): 프로필 정보 갱신!
+        if (this._pulseCounter % 3 === 0) {
+            this._pollProfile();
+        }
+    }
+
+    _refreshToken(callback) {
+        const extDir = Me.path;
+        const candidates = [
+            GLib.build_filenamev([extDir, 'token_refresher.py']),
+            GLib.build_filenamev([GLib.get_home_dir(), 'hack42', 'project', 'token_refresher.py']),
+            GLib.build_filenamev([GLib.get_home_dir(), 'hack42', 'token_refresher.py']),
+        ];
+        let pyScript = null;
+        for (const path of candidates) {
+            if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
+                pyScript = path;
+                break;
+            }
+        }
+        if (!pyScript) {
+            if (this._indicator) this._indicator.status.label.text = '토큰 갱신기 없음';
+            return;
+        }
+
+        const pyBin = GLib.find_program_in_path('python3') || '/usr/bin/python3';
+        const launcher = new Gio.SubprocessLauncher({
+            flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
+        });
 
         try {
-            this._process = Gio.Subprocess.new(['/usr/bin/gjs', workerScript],
-                Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE);
-            const proc = this._process;
-            const input = new Gio.DataInputStream({base_stream: proc.get_stdout_pipe()});
-            this._read(proc, input, this._cancel);
-
-            proc.wait_async(null, (child, result) => {
-                try { child.wait_finish(result); } catch (_) {}
-                if (this._process === child && this._indicator) {
-                    this._process = null;
-                    this._indicator.status.label.text = '워커 재시작 대기 중…';
-                    // 3초 후 자동 복구 (Auto-Respawn)
-                    this._respawnTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => {
-                        this._respawnTimer = 0;
-                        this._startWorker();
-                        return GLib.SOURCE_REMOVE;
-                    });
-                }
+            const proc = launcher.spawnv([pyBin, pyScript]);
+            proc.communicate_utf8_async(null, null, (child, res) => {
+                try {
+                    const [ok, stdout] = child.communicate_utf8_finish(res);
+                    const token = (stdout || '').trim();
+                    if (token && token.startsWith('eyJ')) {
+                        this._auth = `Bearer ${token}`;
+                        this._extractUserId(token);
+                        if (callback) callback();
+                    } else {
+                        if (this._indicator) this._indicator.status.label.text = '로그인 필요';
+                    }
+                } catch (_) {}
             });
-        } catch (e) {
-            this._indicator.status.label.text = '워커 실행 실패: ' + e.message;
-        }
+        } catch (_) {}
     }
 
-    _read(proc, input, cancel) {
-        input.read_line_async(GLib.PRIORITY_DEFAULT, cancel, (stream, result) => {
+    _extractUserId(token) {
+        try {
+            const payload = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+            const claims = JSON.parse(ByteArray.toString(GLib.base64_decode(payload + '='.repeat((4 - payload.length % 4) % 4))));
+            if (claims.user_id) this._userId = String(claims.user_id);
+        } catch (_) {}
+    }
+
+    _apiGet(url, callback) {
+        if (!this._auth) {
+            this._refreshToken(() => this._apiGet(url, callback));
+            return;
+        }
+
+        const msg = Soup.Message.new('GET', url);
+        msg.set_flags(Soup.MessageFlags.NO_REDIRECT);
+        msg.request_headers.append('Authorization', this._auth);
+        msg.request_headers.append('Content-Type', 'application/json');
+        msg.request_headers.append('Origin', ORIGIN);
+        msg.request_headers.append('Referer', `${ORIGIN}/`);
+
+        this._session.send_async(msg, null, (session, result) => {
             try {
-                const [line] = stream.read_line_finish_utf8(result);
-                if (this._process !== proc || cancel.is_cancelled() || line === null)
+                const stream = session.send_finish(result);
+                if (msg.status_code === 401) {
+                    this._auth = null;
+                    this._refreshToken();
+                    callback(401, null);
                     return;
-                if (line.length <= 8192) {
-                    try { this._message(JSON.parse(line)); } catch (_) {}
                 }
-                this._read(proc, stream, cancel);
-            } catch (_) {}
-        });
-    }
-
-    _send(command) {
-        if (!this._process) return;
-        this._commands.push(command);
-        this._writeNext();
-    }
-
-    _writeNext() {
-        if (this._writing || !this._process || !this._commands.length)
-            return;
-        const proc = this._process;
-        const cancel = this._cancel;
-        const bytes = ByteArray.fromString(`${this._commands.shift()}\n`);
-        this._writing = true;
-        proc.get_stdin_pipe().write_all_async(bytes, GLib.PRIORITY_DEFAULT, cancel, (stream, result) => {
-            try { stream.write_all_finish(result); } catch (_) {}
-            if (this._process === proc) {
-                this._writing = false;
-                this._writeNext();
+                if (msg.status_code !== 200) {
+                    callback(msg.status_code, null);
+                    return;
+                }
+                const bytes = stream.read_bytes(65536, null).get_data();
+                if (bytes && bytes.length) {
+                    const json = JSON.parse(ByteArray.toString(bytes));
+                    callback(200, json);
+                } else {
+                    callback(200, null);
+                }
+            } catch (_) {
+                callback(0, null);
             }
         });
     }
 
-    _message(message) {
-        if (!message || typeof message !== 'object') return;
+    // ------------------------------------------------------------------------
+    // [10s] 평가 감시 & 상단 바 시계(초) 실시간 갱신!
+    // ------------------------------------------------------------------------
+    _pollScaleTeams() {
+        this._apiGet(SCALE_TEAMS_URL, (code, data) => {
+            const nowTime = GLib.DateTime.new_now_local().format('%H:%M:%S');
+            const count = Array.isArray(data) ? data.length : 0;
 
-        // 1. My Projects 갱신
-        if (message.type === 'profile-projects') {
-            this._indicator.updateProjects(message.projects);
-            return;
-        }
-
-        // 2. 아바타 사진 갱신
-        if (message.type === 'profile-avatar') {
-            this._indicator.loadAvatarImage();
-            return;
-        }
-
-        // 3. 프로필 정보 갱신
-        if (message.type === 'profile') {
-            if (message.name) this._indicator.profileName.text = message.name;
-            if (message.login) this._indicator.profileLogin.text = `@${message.login}`;
-            this._indicator.loadAvatarImage();
-            return;
-        }
-
-        // 4. 상태 메시지: 시간이 째깍째깍 흐르는 곳!
-        if (message.type === 'status') {
-            this._workerStatus = message.state;
-            let labelText = STATUS[message.state] || message.state;
-
-            if (message.state === 'watching') {
-                const nowTime = GLib.DateTime.new_now_local().format('%H:%M:%S');
-                const count = Number.isInteger(message.count) ? message.count : 0;
-                labelText = `인트라 v3 · 10초마다 확인 중 · 대기 ${count}건 · 최근 ${nowTime}`;
+            if (this._indicator) {
+                // 상단 바 시계 라벨이 10초마다 반드시 째깍째깍 흐름!
+                this._indicator.status.label.text = `인트라 v3 · 10초마다 확인 중 · 대기 ${count}건 · 최근 ${nowTime}`;
             }
-            this._indicator.status.label.text = labelText;
-            return;
-        }
 
-        // 5. 평가 알림
-        if (message.type === 'notification' && typeof message.body === 'string') {
-            if (this._notifications.some(n => n.id === message.id)) return;
-            const nowTime = GLib.DateTime.new_now_local().format('%H:%M');
-            this._notifications.unshift({id: message.id, body: message.body, time: nowTime, test: message.test});
-            this._notifications = this._notifications.slice(0, 5);
-            this._renderCards();
+            if (code === 200 && Array.isArray(data)) {
+                for (const item of data) {
+                    const id = String(item.id);
+                    if (!this._seenIds.has(id)) {
+                        this._seenIds.add(id);
+                        const proj = item.project_name || '평가';
+                        const time = (item.begin_at || '').replace('T', ' ').slice(5, 16);
+                        this._addNotification(`새 평가 예약: ${proj} (${time})`);
+                    }
+                }
+            }
+        });
+    }
 
-            Main.notify(message.test ? 'Pingoose · 테스트 알림' : 'Pingoose · 새 평가 예약!',
-                '상단 패널에서 평가 상세 정보를 확인하세요.');
-            this._flashScreen();
-        }
+    // ------------------------------------------------------------------------
+    // [20s] 진행 중인 과제 (Ongoing Projects)
+    // ------------------------------------------------------------------------
+    _pollProjects() {
+        const url = `https://intrapy.intra.42.fr/api/v1/users/${this._userId}/projects/ongoing?cursus_id=21`;
+        this._apiGet(url, (code, data) => {
+            if (code === 200 && Array.isArray(data) && this._indicator) {
+                const projects = data.map(item => ({
+                    name: item.project_name || item.name || '',
+                    slug: item.project_slug || item.slug || ''
+                })).filter(p => p.name);
+                this._indicator.updateProjects(projects);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // [30s] 프로필 정보 및 아바타
+    // ------------------------------------------------------------------------
+    _pollProfile() {
+        this._apiGet(USER_ME_URL, (code, u) => {
+            if (code === 200 && u && this._indicator) {
+                const fullName = `${u.first_name || ''} ${u.last_name || ''}`.trim();
+                this._indicator.profileName.text = fullName || GLib.get_user_name();
+                this._indicator.profileLogin.text = `@${GLib.get_user_name()}`;
+                this._indicator.loadAvatarImage();
+            }
+        });
+    }
+
+    _sendTestNotification() {
+        this._addNotification('테스트 알림입니다. 실제 평가는 변경되지 않습니다.', true);
+    }
+
+    _addNotification(body, isTest = false) {
+        const nowTime = GLib.DateTime.new_now_local().format('%H:%M');
+        const id = `notif-${GLib.get_monotonic_time()}`;
+        this._notifications.unshift({id, body, time: nowTime, test: isTest});
+        this._notifications = this._notifications.slice(0, 5);
+        this._renderCards();
+
+        Main.notify(isTest ? 'Pingoose · 테스트 알림' : 'Pingoose · 새 평가 예약!',
+            '상단 패널에서 평가 상세 정보를 확인하세요.');
+        this._flashScreen();
     }
 
     _flashScreen() {
@@ -340,12 +411,13 @@ class Pingoose {
     }
 
     disable() {
-        if (this._respawnTimer) { GLib.source_remove(this._respawnTimer); this._respawnTimer = 0; }
+        if (this._pollTimerId) {
+            GLib.source_remove(this._pollTimerId);
+            this._pollTimerId = 0;
+        }
         if (this._settingsChanged) this._settings.disconnect(this._settingsChanged);
         this._settingsChanged = 0;
         this._clearFlash();
-        this._cancel.cancel();
-        if (this._process) { this._send('quit'); this._process = null; }
         if (this._indicator) { this._indicator.destroy(); this._indicator = null; }
     }
 }
