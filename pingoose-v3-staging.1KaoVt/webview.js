@@ -416,28 +416,44 @@ class Worker {
         for (const row of plan.added) emit(Model.notification(row));
         this.publishEvaluations();
         for (const row of rows) {
-            const previous = previousRows.get(row.id);
-            if (previous && previous.begin !== row.begin && !this.evaluationState.dismissed.includes(row.id))
-                emit({type: 'notification', id: `rescheduled:${row.id}:${row.begin}`, body: `Evaluation time changed · ${row.project}\n${new Date(row.begin).toLocaleString('en-GB')}`});
-            const identityChanged = previous && row.users.length && JSON.stringify(previous.users) !== JSON.stringify(row.users);
             const remaining = Date.parse(row.begin) - Date.now();
-            const reminderKey = `${row.id}:${row.begin}:${row.users.join(',')}`;
-            if ((remaining > 0 && remaining <= 890000 || identityChanged) && !this.evaluationState.dismissed.includes(row.id) && !this.evaluationState.reminders.includes(reminderKey)) {
-                {
-                    this.evaluationState.reminders = [...this.evaluationState.reminders, reminderKey].slice(-2000);
-                    this.writeState(this.evaluationState);
-                    emit({type: 'notification', id: `reminder:${reminderKey}`, body:
-                        `Evaluation match confirmed · ${row.project}\n${row.users.length ? row.users.join(', ') : 'Someone (identity unavailable)'} · Seat: Unavailable`});
+            const counterpart = row.users.length ? row.users.join(', ') : '';
+            const seat = row.users.length && row.seats ? (row.seats[row.users[0]] || '확인 중…') : '미배정';
 
-                }
+            // 1. [15분 전 알림]: 15분 이하이고 아직 발송 안 한 경우 딱 1번!
+            const key15m = `15m:${row.id}`;
+            if (remaining > 0 && remaining <= 900000 && !this.evaluationState.dismissed.includes(row.id) && !this.evaluationState.reminders.includes(key15m)) {
+                this.evaluationState.reminders = [...this.evaluationState.reminders, key15m].slice(-2000);
+                this.writeState(this.evaluationState);
+                const userText = counterpart ? `${counterpart}님 (좌석: ${seat})` : '상대방 매칭 대기 중';
+                emit({
+                    type: 'notification',
+                    id: key15m,
+                    body: `[15분 전] 평가 매칭 · ${row.project}\n상대: ${userText}`
+                });
+            }
+
+            // 2. [평가 시작 알림]: 시작 시각 도달 시 딱 1번!
+            const keyStart = `start:${row.id}`;
+            if (remaining <= 0 && remaining >= -300000 && !this.evaluationState.dismissed.includes(row.id) && !this.evaluationState.reminders.includes(keyStart)) {
+                this.evaluationState.reminders = [...this.evaluationState.reminders, keyStart].slice(-2000);
+                this.writeState(this.evaluationState);
+                const userText = counterpart ? `${counterpart}님 (좌석: ${seat})` : '';
+                emit({
+                    type: 'notification',
+                    id: keyStart,
+                    body: `[평가 시작] ${row.project} 평가가 지금 시작됩니다!\n${userText}`.trim()
+                });
             }
         }
+
+        // 상대방 좌석 및 아바타 API 조회 (웹뷰 띄우지 않고 0.05초 만에 공식 API로 조회!)
         this.counterpartChecks ||= new Map();
         for (const row of rows.filter(row => !this.evaluationState.dismissed.includes(row.id))) for (const login of row.users) {
             const key = `${row.id}:${login}`;
             if (now() >= (this.counterpartChecks.get(key) || 0)) {
-                this.counterpartChecks.set(key, now() + 300);
-                this.lookupSeat(row, login, identity);
+                this.counterpartChecks.set(key, now() + 60);
+                this.lookupSeatViaAPI(row, login, identity);
             }
         }
         this.backoff = 20;
@@ -454,72 +470,66 @@ class Worker {
         emit({type: 'evaluations', rows: this.evaluationState.evaluations});
     }
 
-    lookupSeat(row, login, identity) {
-        // Separate hidden view keeps the signed-in user's profile intact.
-        const view = new WebKit2.WebView({web_context: this.context});
-        view.get_settings().set_enable_write_console_messages_to_stdout(false);
-        view.connect('permission-request', (_view, request) => { request.deny(); return true; });
-        view.connect('decide-policy', (_view, decision, type) => {
-            if (type === WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION ||
-                (type === WebKit2.PolicyDecisionType.NAVIGATION_ACTION && !allowedURI(decision.get_navigation_action().get_request().get_uri()))) {
-                decision.ignore(); return true;
-            }
-            return false;
+    lookupSeatViaAPI(row, login, identity) {
+        if (!login || !identity || stopped) return;
+        const url = `https://intrapy.intra.42.fr/api/v1/users/${login}`;
+        const message = Soup.Message.new('GET', url);
+        message.set_flags(Soup.MessageFlags.NO_REDIRECT);
+        message.request_headers.append('Authorization', identity.header);
+        message.request_headers.append('Content-Type', 'application/json');
+        message.request_headers.append('Origin', 'https://profile-v3.intra.42.fr');
+        message.request_headers.append('Referer', 'https://profile-v3.intra.42.fr/');
+
+        this.session.send_async(message, null, (session, result) => {
+            if (stopped || this.auth !== identity) return;
+            try {
+                const stream = session.send_finish(result);
+                if (message.status_code === 200) {
+                    const bytes = stream.read_bytes(65536, null).get_data();
+                    if (bytes && bytes.length) {
+                        const u = JSON.parse(ByteArray.toString(bytes));
+                        const seat = u.location || '미출석';
+                        row.seats = {...row.seats, [login]: seat};
+                        const stored = this.evaluationState?.evaluations.find(item => item.id === row.id);
+                        if (stored) {
+                            stored.seats = {...stored.seats, ...row.seats};
+                            this.writeState(this.evaluationState);
+                            this.publishEvaluations();
+                        }
+                        if (u.image && !stored?.avatars?.includes(login)) {
+                            this.fetchCounterpartImage(u.image, login, row);
+                        }
+                    }
+                }
+            } catch (_) {}
         });
-        let avatarSaved = false;
-        let foundSeat = null;
-        view.connect('resource-load-started', (_view, resource, request) => {
-            const uri = request.get_uri() || '';
-            const match = uri.match(/^https:\/\/cdn\.intra\.42\.fr\/users\/.*\/([a-zA-Z0-9_-]+)\.(?:jpg|jpeg|png|webp)(?:[?#]|$)/i);
-            if (!match || match[1] !== login) return;
-            resource.connect('finished', () => {
-                const response = resource.get_response();
-                if (response?.get_status_code() !== 200 || !/^image\//.test(response.get_mime_type() || '')) return;
-                resource.get_data(this.cancel, (item, result) => {
-                    try {
-                        const bytes = item.get_data_finish(result);
-                        if (stopped || this.auth !== identity || !bytes?.length || bytes.length > 2000000) return;
-                        const active = this.evaluationState?.evaluations.find(value => value.id === row.id);
-                        if (!active || !active.users.includes(login)) return;
-                        Gio.File.new_for_path(`${this.stateDirectory}/counterpart-${login}`).replace_contents(bytes, null, false,
-                            Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION, null);
-                        avatarSaved = true;
-                        const stored = this.evaluationState?.evaluations.find(value => value.id === row.id);
+    }
+
+    fetchCounterpartImage(imageName, login, row) {
+        const url = `https://cdn.intra.42.fr/users/${imageName}`;
+        const msg = Soup.Message.new('GET', url);
+        msg.request_headers.append('User-Agent', 'Mozilla/5.0');
+        msg.request_headers.append('Referer', 'https://profile-v3.intra.42.fr/');
+
+        this.session.send_async(msg, null, (s, res) => {
+            try {
+                const stream = s.send_finish(res);
+                if (msg.status_code === 200) {
+                    const bytes = stream.read_bytes(2000000, null).get_data();
+                    if (bytes && bytes.length > 500) {
+                        Gio.File.new_for_path(`${this.stateDirectory}/counterpart-${login}`).replace_contents(
+                            bytes, null, false, Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION, null
+                        );
+                        const stored = this.evaluationState?.evaluations.find(item => item.id === row.id);
                         if (stored) {
                             stored.avatars = [...new Set([...(stored.avatars || []), login])];
                             this.writeState(this.evaluationState);
                             this.publishEvaluations();
                         }
-                    } catch (_) { /* Keep the placeholder; retry on a later refresh. */ }
-                });
-            });
+                    }
+                }
+            } catch (_) {}
         });
-        let finished = false;
-        const finish = seat => {
-            if (finished) return;
-            finished = true;
-            view.destroy();
-            if (stopped || this.auth !== identity) return;
-            row.seats = {...row.seats, [login]: seat || 'Unavailable'};
-            const stored = this.evaluationState?.evaluations.find(item => item.id === row.id);
-            if (stored) { stored.seats = {...stored.seats, ...row.seats}; this.writeState(this.evaluationState); this.publishEvaluations(); }
-            if (seat && stored) emit({type: 'notification', id: `seat:${row.id}:${login}`, body: `${row.project} · ${login}\nSeat: ${seat}`});
-        };
-        let attempts = 0;
-        const timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
-            if (finished) return GLib.SOURCE_REMOVE;
-            if (++attempts >= 10 || stopped || this.auth !== identity) { finish(foundSeat); return GLib.SOURCE_REMOVE; }
-            // Seat lookup is deliberately conservative: no arbitrary page text is reported.
-            view.run_javascript_in_world(`JSON.stringify(Array.from(document.querySelectorAll('div,span')).map(e=>e.children.length ? '' : e.textContent.trim()).find(t=>/^c[0-9]+r[0-9]+s[0-9]+$/i.test(t)) || null)`, 'pingoose-seat', this.cancel, (page, result) => {
-                try {
-                    const seat = JSON.parse(page.run_javascript_in_world_finish(result).get_js_value().to_string());
-                    if (seat) foundSeat = seat;
-                    if (foundSeat && (avatarSaved || attempts >= 5)) { GLib.source_remove(timer); finish(foundSeat); }
-                } catch (_) {}
-            });
-            return GLib.SOURCE_CONTINUE;
-        });
-        view.load_uri(`https://profile-v3.intra.42.fr/users/${login}`);
     }
 
     fail(state, wait = 0) {
