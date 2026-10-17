@@ -120,3 +120,55 @@
 .pingoose-profile-login { font-size: 0.95em; }
 
 .pingoose-profile-container { padding-top: 0; }
+
+/* Seat-to-seat chat */
+.pingoose-chat-container { padding: 4px 24px 10px; }
+.pingoose-chat { width: 412px; spacing: 8px; }
+.pingoose-chat-header { spacing: 8px; }
+.pingoose-chat-status { padding: 3px 9px; border-radius: 10px; font-size: 0.78em; font-weight: bold; }
+.pingoose-chat-status-ok { color: #85d6cb; background-color: rgba(133,214,203,0.12); }
+.pingoose-chat-status-err { color: #ff6464; background-color: rgba(255,100,100,0.12); }
+.pingoose-chat-status-err:hover, .pingoose-chat-status-err:focus { background-color: rgba(255,100,100,0.26); }
+.pingoose-chat-chip-row, .pingoose-chat-chips { spacing: 6px; }
+.pingoose-chat-chip { border-radius: 14px; padding-right: 4px; background-color: rgba(127,127,127,0.16); }
+.pingoose-chat-chip-active { background-color: rgba(133,214,203,0.28); }
+.pingoose-chat-chip-button { padding: 4px 4px 4px 10px; border-radius: 14px; }
+.pingoose-chat-chip-content { spacing: 5px; }
+.pingoose-chat-chip-close { width: 18px; height: 18px; border-radius: 9px; padding: 0; font-size: 12px; }
+.pingoose-chat-chip-close:hover, .pingoose-chat-chip-close:focus { background-color: #b83b48; color: white; }
+.pingoose-chat-dot { font-size: 0.65em; }
+.pingoose-chat-dot-on { color: #5fd38d; }
+.pingoose-chat-dot-wait { color: #f0c05a; }
+.pingoose-chat-dot-off { color: #8a929a; }
+.pingoose-chat-badge { min-width: 10px; padding: 0 5px; border-radius: 8px; background-color: #e5484d; color: white; font-size: 0.75em; font-weight: bold; text-align: center; }
+.pingoose-chat-add { width: 28px; height: 28px; padding: 0; border-radius: 14px; font-weight: bold; background-color: rgba(127,127,127,0.16); }
+.pingoose-chat-add:hover, .pingoose-chat-add:focus { background-color: rgba(127,127,127,0.3); }
+.pingoose-chat-scroll { height: 220px; border-radius: 10px; background-color: rgba(0,0,0,0.18); }
+.pingoose-chat-scroll StScrollBar { min-width: 8px; }
+.pingoose-chat-log { padding: 10px; spacing: 6px; }
+.pingoose-chat-bubble { padding: 7px 11px; spacing: 2px; }
+.pingoose-chat-bubble-in { border-radius: 14px 14px 14px 4px; background-color: rgba(127,127,127,0.24); }
+.pingoose-chat-bubble-out { border-radius: 14px 14px 4px 14px; background-color: #2f7f74; color: #ffffff; }
+.pingoose-chat-text { max-width: 280px; }
+.pingoose-chat-time { font-size: 0.72em; color: #9ca9b4; }
+.pingoose-chat-bubble-out .pingoose-chat-time { color: rgba(255,255,255,0.7); }
+.pingoose-chat-system { font-size: 0.78em; color: #8a929a; padding: 2px 0; text-align: center; }
+.pingoose-chat-empty { padding: 56px 16px; color: #9ca9b4; text-align: center; }
+.pingoose-chat-input-row { spacing: 6px; }
+.pingoose-chat-entry { padding: 7px 10px; border-radius: 10px; }
+.pingoose-chat-entry-error { border: 1px solid #ff6464; }
+.pingoose-chat-send { min-width: 16px; padding: 0 12px; border-radius: 10px; background-color: #2f7f74; color: white; font-weight: bold; }
+.pingoose-chat-send:hover, .pingoose-chat-send:focus { background-color: #3a9a8c; }
+.pingoose-person-seat-row { spacing: 8px; }
+.pingoose-chat-seat-button { padding: 1px 8px; border-radius: 8px; font-size: 0.8em; font-weight: bold; color: #85d6cb; background-color: rgba(133,214,203,0.14); }
+.pingoose-chat-seat-button:hover, .pingoose-chat-seat-button:focus { background-color: rgba(133,214,203,0.3); }
+
+.pingoose-light .pingoose-chat-scroll { background-color: #e7ecef; }
+.pingoose-light .pingoose-chat-bubble-in { background-color: #ffffff; }
+.pingoose-light .pingoose-chat-bubble-out, .pingoose-light .pingoose-chat-send { background-color: #16796b; }
+.pingoose-light .pingoose-chat-send:hover, .pingoose-light .pingoose-chat-send:focus { background-color: #1d9584; }
+.pingoose-light .pingoose-chat-time, .pingoose-light .pingoose-chat-system, .pingoose-light .pingoose-chat-empty { color: #596673; }
+.pingoose-light .pingoose-chat-bubble-out .pingoose-chat-time { color: rgba(255,255,255,0.8); }
+.pingoose-light .pingoose-chat-status-ok, .pingoose-light .pingoose-chat-seat-button { color: #16796b; background-color: rgba(22,121,107,0.12); }
+.pingoose-light .pingoose-chat-status-err { color: #c92c36; }
+.pingoose-light .pingoose-chat-chip-active { background-color: rgba(22,121,107,0.2); }

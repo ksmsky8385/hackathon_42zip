@@ -5,7 +5,11 @@ const PanelMenu = imports.ui.panelMenu;
 const PopupMenu = imports.ui.popupMenu;
 const Me = imports.misc.extensionUtils.getCurrentExtension();
 const {FlashManager} = Me.imports.flash;
+const Chat = Me.imports.chat;
 const ByteArray = imports.byteArray;
+
+// Notification cards kept in the menu; older ones are dropped. The list scrolls.
+const MAX_CARDS = 100;
 
 const STATUS = Object.fromEntries([
     'authenticated', 'loading', 'watching', 'login-needed', 'auth-error',
@@ -34,6 +38,13 @@ function releasePointerHighlight(item) {
         return Clutter.EVENT_PROPAGATE;
     });
     return item;
+}
+
+function wrapLabel(label) {
+    label.clutter_text.line_wrap = true;
+    label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+    label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+    return label;
 }
 
 const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMenu.Button {
@@ -344,6 +355,7 @@ class Pingoose {
         syncFlashCount();
         this._flashMenu = flashMenu;
         this._renderCards();
+        this._buildChat();
         this._buildSettings();
         try {
             this._process = Gio.Subprocess.new(['/usr/bin/gjs', `${Me.path}/webview.js`],
@@ -440,6 +452,216 @@ class Pingoose {
         indicator.onLoginStateChanged = () => showSettings(false);
         gear.connect('clicked', () => showSettings(true));
         showSettings(false);
+    }
+
+    _buildChat() {
+        const indicator = this._indicator;
+        const center = Clutter.ActorAlign.CENTER;
+        this._chat = new Chat.ChatService();
+        this._chatActive = null;
+        const ui = this._chatUi = {stick: true};
+        ui.separator = new PopupMenu.PopupSeparatorMenuItem();
+        indicator.menu.addMenuItem(ui.separator);
+        ui.item = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        ui.item.remove_all_children();
+        ui.item.add_style_class_name('pingoose-chat-container');
+        const root = new St.BoxLayout({vertical: true, x_expand: true, style_class: 'pingoose-chat'});
+        ui.item.add_child(root);
+        indicator.menu.addMenuItem(ui.item);
+
+        const header = new St.BoxLayout({style_class: 'pingoose-chat-header'});
+        header.add_child(new St.Label({text: 'Chat', x_expand: true, y_align: center, style_class: 'pingoose-heading'}));
+        // Clicking the status retries the listener when the port was taken.
+        ui.status = new St.Button({can_focus: true, y_align: center, style_class: 'pingoose-chat-status'});
+        ui.status.connect('clicked', () => { if (this._chat.state !== 'listening') this._chat.start(); });
+        header.add_child(ui.status);
+        root.add_child(header);
+
+        const chipRow = new St.BoxLayout({style_class: 'pingoose-chat-chip-row'});
+        const chipScroll = new St.ScrollView({x_expand: true, overlay_scrollbars: true, style_class: 'pingoose-chat-chip-scroll'});
+        chipScroll.set_policy(St.PolicyType.AUTOMATIC, St.PolicyType.NEVER);
+        ui.chips = new St.BoxLayout({style_class: 'pingoose-chat-chips'});
+        chipScroll.add_actor(ui.chips);
+        chipRow.add_child(chipScroll);
+        const add = new St.Button({label: '+', can_focus: true, y_align: center,
+            accessible_name: 'New chat', style_class: 'pingoose-chat-add'});
+        chipRow.add_child(add);
+        root.add_child(chipRow);
+
+        ui.peerRow = new St.BoxLayout({visible: false, style_class: 'pingoose-chat-input-row'});
+        ui.peerEntry = new St.Entry({hint_text: '좌석 또는 호스트 (예: c2r3s4)', can_focus: true,
+            x_expand: true, style_class: 'pingoose-chat-entry'});
+        const connect = new St.Button({label: '연결', can_focus: true, style_class: 'pingoose-chat-send'});
+        ui.peerRow.add_child(ui.peerEntry);
+        ui.peerRow.add_child(connect);
+        root.add_child(ui.peerRow);
+        const submitPeer = () => {
+            const key = this._chat.open(ui.peerEntry.text);
+            if (!key) {
+                ui.peerEntry.add_style_class_name('pingoose-chat-entry-error');
+                return;
+            }
+            ui.peerEntry.text = '';
+            ui.peerRow.hide();
+            this._selectChat(key);
+        };
+        ui.peerEntry.clutter_text.connect('activate', submitPeer);
+        ui.peerEntry.clutter_text.connect('text-changed', () => ui.peerEntry.remove_style_class_name('pingoose-chat-entry-error'));
+        connect.connect('clicked', submitPeer);
+        add.connect('clicked', () => {
+            ui.peerRow.visible = !ui.peerRow.visible;
+            if (ui.peerRow.visible) global.stage.set_key_focus(ui.peerEntry);
+        });
+
+        const scroll = new St.ScrollView({x_expand: true, overlay_scrollbars: false, style_class: 'pingoose-chat-scroll'});
+        scroll.set_policy(St.PolicyType.NEVER, St.PolicyType.AUTOMATIC);
+        ui.log = new St.BoxLayout({vertical: true, x_expand: true, style_class: 'pingoose-chat-log'});
+        scroll.add_actor(ui.log);
+        root.add_child(scroll);
+        // Follow new messages only while the view is already at the bottom.
+        const adjustment = scroll.vscroll.adjustment;
+        adjustment.connect('notify::value', () => {
+            ui.stick = adjustment.value + adjustment.page_size >= adjustment.upper - 4;
+        });
+        adjustment.connect('changed', () => {
+            if (ui.stick) adjustment.value = adjustment.upper - adjustment.page_size;
+        });
+
+        const inputRow = new St.BoxLayout({style_class: 'pingoose-chat-input-row'});
+        ui.entry = new St.Entry({can_focus: true, x_expand: true, style_class: 'pingoose-chat-entry'});
+        ui.entry.clutter_text.max_length = 1000;
+        ui.send = new St.Button({can_focus: true, accessible_name: 'Send', style_class: 'pingoose-chat-send'});
+        ui.send.set_child(new St.Icon({icon_name: 'mail-send-symbolic', icon_size: 16}));
+        inputRow.add_child(ui.entry);
+        inputRow.add_child(ui.send);
+        root.add_child(inputRow);
+        const submit = () => {
+            if (!this._chatActive || !this._chat.send(this._chatActive, ui.entry.text)) return;
+            ui.entry.text = '';
+        };
+        ui.entry.clutter_text.connect('activate', submit);
+        ui.send.connect('clicked', submit);
+
+        this._chat.connect('server-state', () => this._renderChatStatus());
+        this._chat.connect('peer-changed', () => { this._renderChatChips(); this._updatePanelLabel(); });
+        this._chat.connect('message', (_chat, key, entry) => this._chatMessage(key, entry));
+        indicator.menu.connect('open-state-changed', (_menu, open) => {
+            if (!open || !this._chat) return;
+            if (this._chatActive) this._chat.markRead(this._chatActive);
+            this._updatePanelLabel();
+        });
+        this._chat.start();
+        this._renderChatStatus();
+        this._renderChat();
+    }
+
+    _renderChatStatus() {
+        const ui = this._chatUi;
+        if (!ui) return;
+        const state = this._chat.state;
+        const seat = GLib.get_host_name().split('.')[0];
+        ui.status.label = state === 'listening' ? `● ${seat} · :${this._chat.port} 대기중`
+            : state === 'port-busy' ? `● :${this._chat.port} 사용중 · 다시 시도` : '● 꺼짐';
+        ui.status.style_class = `pingoose-chat-status pingoose-chat-status-${state === 'listening' ? 'ok' : 'err'}`;
+    }
+
+    _renderChatChips() {
+        const ui = this._chatUi;
+        if (!ui) return;
+        const center = Clutter.ActorAlign.CENTER;
+        ui.chips.destroy_all_children();
+        for (const peer of this._chat.peers) {
+            const chip = new St.BoxLayout({style_class: peer.key === this._chatActive
+                ? 'pingoose-chat-chip pingoose-chat-chip-active' : 'pingoose-chat-chip'});
+            const pick = new St.Button({can_focus: true, style_class: 'pingoose-chat-chip-button'});
+            const content = new St.BoxLayout({style_class: 'pingoose-chat-chip-content'});
+            const dot = peer.connections.length ? 'on' : peer.connecting ? 'wait' : 'off';
+            content.add_child(new St.Label({text: '●', y_align: center, style_class: `pingoose-chat-dot pingoose-chat-dot-${dot}`}));
+            content.add_child(new St.Label({text: peer.key, y_align: center}));
+            if (peer.unread) {
+                content.add_child(new St.Label({text: peer.unread > 9 ? '9+' : String(peer.unread),
+                    y_align: center, style_class: 'pingoose-chat-badge'}));
+            }
+            pick.set_child(content);
+            pick.connect('clicked', () => this._selectChat(peer.key));
+            const close = new St.Button({label: '×', can_focus: true, y_align: center,
+                accessible_name: `Close chat with ${peer.key}`, style_class: 'pingoose-chat-chip-close'});
+            close.connect('clicked', () => {
+                this._chat.close(peer.key);
+                if (this._chatActive !== peer.key) return;
+                this._chatActive = this._chat.peers[0]?.key ?? null;
+                this._renderChat();
+            });
+            chip.add_child(pick);
+            chip.add_child(close);
+            ui.chips.add_child(chip);
+        }
+    }
+
+    _renderChat() {
+        const ui = this._chatUi;
+        this._renderChatChips();
+        ui.log.destroy_all_children();
+        ui.placeholder = null;
+        ui.stick = true;
+        const peer = this._chatActive ? this._chat.peer(this._chatActive) : null;
+        ui.entry.reactive = ui.send.reactive = !!peer;
+        ui.entry.hint_text = peer ? `${peer.key}에게 메시지…` : '먼저 + 로 상대를 추가하세요';
+        if (!peer?.history.length) {
+            ui.placeholder = wrapLabel(new St.Label({x_expand: true, style_class: 'pingoose-chat-empty',
+                text: peer ? '아직 메시지가 없어요. 첫 메시지를 보내보세요.'
+                    : '+ 를 눌러 좌석(예: c2r3s4)을 입력하면 대화가 시작돼요.\n상대도 Pingoose 를 켜두면 바로 받아요.'}));
+            ui.log.add_child(ui.placeholder);
+            return;
+        }
+        for (const entry of peer.history) this._appendChatEntry(entry);
+    }
+
+    _appendChatEntry(entry) {
+        const ui = this._chatUi;
+        ui.placeholder?.destroy();
+        ui.placeholder = null;
+        if (entry.dir === 'sys') {
+            ui.log.add_child(wrapLabel(new St.Label({text: `${entry.text} · ${entry.time}`,
+                x_align: Clutter.ActorAlign.CENTER, style_class: 'pingoose-chat-system'})));
+            return;
+        }
+        const out = entry.dir === 'out';
+        const align = out ? Clutter.ActorAlign.END : Clutter.ActorAlign.START;
+        const bubble = new St.BoxLayout({vertical: true, x_expand: true, x_align: align,
+            style_class: `pingoose-chat-bubble pingoose-chat-bubble-${out ? 'out' : 'in'}`});
+        // Plain text only: peer input must never be parsed as Pango markup.
+        bubble.add_child(wrapLabel(new St.Label({text: entry.text, style_class: 'pingoose-chat-text'})));
+        bubble.add_child(new St.Label({text: entry.time, x_align: align, style_class: 'pingoose-chat-time'}));
+        ui.log.add_child(bubble);
+    }
+
+    _chatMessage(key, entry) {
+        if (!this._chatUi) return;
+        if (!this._chatActive) {
+            this._chatActive = key;
+            this._renderChat();
+        } else if (key === this._chatActive) {
+            if (entry.dir === 'out') this._chatUi.stick = true;
+            this._appendChatEntry(entry);
+        }
+        if (entry.dir !== 'in') return;
+        if (this._indicator.menu.isOpen && !this._settingsVisible && this._chatActive === key) {
+            this._chat.markRead(key);
+            return;
+        }
+        this._renderChatChips();
+        this._updatePanelLabel();
+        this._showBanner({id: `chat:${key}`, peer: key, body: entry.text});
+        this._flashScreen();
+    }
+
+    _selectChat(key) {
+        this._chatActive = key;
+        this._chat.markRead(key);
+        this._renderChat();
+        this._updatePanelLabel();
+        global.stage.set_key_focus(this._chatUi.entry);
     }
 
     _clearProfile() {
@@ -606,7 +828,7 @@ class Pingoose {
         this._notifications.unshift({id: message.id, body: message.body,
             test: message.test === true, category: message.category,
             unread: !this._indicator.menu.isOpen || this._settingsVisible, time: GLib.DateTime.new_now_local().format('%H:%M')});
-        this._notifications.length = Math.min(this._notifications.length, 5);
+        this._notifications.length = Math.min(this._notifications.length, MAX_CARDS);
         this._renderCards();
         this._showBanner(message);
         this._flashScreen();
@@ -618,14 +840,19 @@ class Pingoose {
             this._bannerSource.connect('destroy', () => { this._bannerSource = null; });
             Main.messageTray.add(this._bannerSource);
         }
-        const title = message.test ? 'Test notification' : message.category === 'agenda' ? 'New agenda event' :
+        const chat = message.id.startsWith('chat:');
+        const title = chat ? `💬 ${message.peer}` : message.test ? 'Test notification' : message.category === 'agenda' ? 'New agenda event' :
             message.id.startsWith('reminder:') ? 'Evaluation reminder' :
             message.id.startsWith('seat:') ? 'Evaluation location' :
             message.id.startsWith('rescheduled:') ? 'Evaluation rescheduled' : 'Evaluation matched';
         const banner = new MessageTray.Notification(this._bannerSource, title,
-            'Open Pingoose to view details.');
+            chat ? message.body.slice(0, 200) : 'Open Pingoose to view details.');
         banner.setTransient(true);
-        banner.connect('activated', () => this._indicator?.menu.open());
+        banner.connect('activated', () => {
+            if (!this._indicator) return;
+            this._indicator.menu.open();
+            if (chat && this._chat?.peer(message.peer)) this._selectChat(message.peer);
+        });
         this._bannerSource.showNotification(banner);
     }
 
@@ -679,7 +906,19 @@ class Pingoose {
                 person.add_child(avatar);
                 const details = new St.BoxLayout({vertical: true, y_align: Clutter.ActorAlign.CENTER, style_class: 'pingoose-person-details'});
                 details.add_child(new St.Label({text: login ? `@${login}` : 'Awaiting match', style_class: 'pingoose-person-login'}));
-                details.add_child(new St.Label({text: `Seat · ${login ? row.seats?.[login] || 'Unavailable' : 'Unavailable'}`, style_class: 'pingoose-person-seat'}));
+                const seat = login ? row.seats?.[login] || 'Unavailable' : 'Unavailable';
+                const seatRow = new St.BoxLayout({style_class: 'pingoose-person-seat-row'});
+                seatRow.add_child(new St.Label({text: `Seat · ${seat}`, y_align: Clutter.ActorAlign.CENTER, style_class: 'pingoose-person-seat'}));
+                if (Chat.SEAT.test(seat)) {
+                    const chat = new St.Button({label: 'Chat', can_focus: true, y_align: Clutter.ActorAlign.CENTER,
+                        accessible_name: `Chat with ${seat}`, style_class: 'pingoose-chat-seat-button'});
+                    chat.connect('clicked', () => {
+                        const key = this._chat?.open(seat);
+                        if (key) this._selectChat(key);
+                    });
+                    seatRow.add_child(chat);
+                }
+                details.add_child(seatRow);
                 person.add_child(details);
                 box.add_child(person);
             }
@@ -751,7 +990,9 @@ class Pingoose {
             (this._agenda || []).filter(row => row.feedback).length;
         const unread = this._unreadIds?.size ?? (this._notifications || []).filter(row => row.unread).length;
         const badge = count => count > 5 ? '5+' : String(count);
-        if (feedback) indicator.count.text = `Feedback ${badge(feedback)}`;
+        const chat = this._chat?.unread ?? 0;
+        if (chat) indicator.count.text = `Chat ${badge(chat)}`;
+        else if (feedback) indicator.count.text = `Feedback ${badge(feedback)}`;
         else if (unread) indicator.count.text = `New ${badge(unread)}`;
         else if (indicator.profileReady) indicator.count.text = '42';
     }
@@ -768,7 +1009,12 @@ class Pingoose {
         indicator.evaluationSeparator.actor.visible = evaluationsVisible && (agendaVisible || notificationsVisible);
         indicator.notificationItem.actor.visible = notificationsVisible;
         indicator.notificationSeparator.actor.visible = false;
-        if (indicator.overviewSeparator) indicator.overviewSeparator.actor.visible = evaluationsVisible || agendaVisible || notificationsVisible;
+        const chatVisible = !!this._chatUi && !indicator.loginOnly && !this._settingsVisible;
+        if (this._chatUi) {
+            this._chatUi.item.actor.visible = chatVisible;
+            this._chatUi.separator.actor.visible = chatVisible && (evaluationsVisible || agendaVisible || notificationsVisible);
+        }
+        if (indicator.overviewSeparator) indicator.overviewSeparator.actor.visible = evaluationsVisible || agendaVisible || notificationsVisible || chatVisible;
     }
 
     _renderCards() {
@@ -841,6 +1087,11 @@ class Pingoose {
         if (proc) {
             try { proc.send_signal(15); } catch (_) { /* It already exited. */ }
         }
+        // Close the listener and every peer socket before the UI goes away.
+        this._chat?.destroy();
+        this._chat = null;
+        this._chatUi = null;
+        this._chatActive = null;
         this._indicator?.destroy();
         this._indicator = null;
         this._notifications = [];
