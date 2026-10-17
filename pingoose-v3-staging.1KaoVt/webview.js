@@ -532,6 +532,70 @@ class Worker {
         });
     }
 
+    // chat-lookup:<login> → {type:'chat-user', login, seat, name, avatar} or {type:'chat-user', login, error}.
+    // Caching, merging and budgets live in chat.js; this only respects the shared Retry-After window.
+    chatLookup(login) {
+        if (!/^[a-z0-9_-]{1,64}$/.test(login)) return;
+        const reply = extra => emit({type: 'chat-user', login, ...extra});
+        const identity = this.auth;
+        if (!identity) { reply({error: 'login-needed'}); return; }
+        if (now() < this.notBefore) { reply({error: 'rate-limited'}); return; }
+        const message = Soup.Message.new('GET', `https://intrapy.intra.42.fr/api/v1/users/${login}`);
+        message.set_flags(Soup.MessageFlags.NO_REDIRECT);
+        message.request_headers.append('Authorization', identity.header);
+        message.request_headers.append('Content-Type', 'application/json');
+        message.request_headers.append('Origin', 'https://profile-v3.intra.42.fr');
+        message.request_headers.append('Referer', 'https://profile-v3.intra.42.fr/');
+
+        this.session.send_async(message, null, (session, result) => {
+            if (stopped) return;
+            let user;
+            try {
+                const stream = session.send_finish(result);
+                const code = message.status_code;
+                if (code === 404) { reply({error: 'not-found'}); return; }
+                if (code === 401) { reply({error: 'login-needed'}); return; }
+                if (code === 429) {
+                    const delay = Math.max(30, Model.retryAfter(message.response_headers.get_one('Retry-After')));
+                    this.notBefore = Math.max(this.notBefore, now() + delay);
+                }
+                if (code !== 200) { reply({error: 'rate-limited'}); return; }
+                user = JSON.parse(ByteArray.toString(stream.read_bytes(65536, null).get_data()));
+            } catch (_) { reply({error: 'rate-limited'}); return; }
+            const answer = {
+                seat: typeof user?.location === 'string' && user.location ? user.location.toLowerCase() : null,
+                name: typeof user?.displayname === 'string' ? user.displayname : login,
+            };
+            if (typeof user?.image !== 'string' || !user.image) { reply({...answer, avatar: false}); return; }
+            this.fetchChatAvatar(user.image, login, saved => reply({...answer, avatar: saved}));
+        });
+    }
+
+    // Stored as chat-avatar-<login>: the counterpart- prefix is pruned by cleanupCounterpartImages.
+    fetchChatAvatar(imageName, login, done) {
+        const msg = Soup.Message.new('GET', `https://cdn.intra.42.fr/users/${imageName}`);
+        msg.request_headers.append('User-Agent', 'Mozilla/5.0');
+        msg.request_headers.append('Referer', 'https://profile-v3.intra.42.fr/');
+
+        this.session.send_async(msg, null, (s, res) => {
+            if (stopped) return;
+            let saved = false;
+            try {
+                const stream = s.send_finish(res);
+                if (msg.status_code === 200) {
+                    const bytes = stream.read_bytes(2000000, null).get_data();
+                    if (bytes && bytes.length > 500) {
+                        Gio.File.new_for_path(`${this.stateDirectory}/chat-avatar-${login}`).replace_contents(
+                            bytes, null, false, Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION, null
+                        );
+                        saved = true;
+                    }
+                }
+            } catch (_) {}
+            done(saved);
+        });
+    }
+
     fail(state, wait = 0) {
         const delay = Math.max(this.backoff, wait);
         if (wait > 0 || state === 'rate-limit') this.notBefore = Math.max(this.notBefore, now() + delay);
@@ -782,6 +846,7 @@ class Worker {
             emit({type: 'evaluation-dismissed', id});
             this.publishEvaluations();
         }
+        else if (command.startsWith('chat-lookup:')) this.chatLookup(command.slice(12));
         else if (command === 'quit') stop();
         else if (command === 'diagnose') {
             this.profileDiagnostics = {};
@@ -836,6 +901,11 @@ function selfTest() {
         !profileURI('https://user@profile-v3.intra.42.fr/') && !allowedURI('http://auth.42.fr/') &&
         !allowedURI('https://auth.42.fr:444/'), 'origin boundary');
     worker = new Worker();
+    const chatReplies = () => testMessages.filter(message => message.type === 'chat-user');
+    worker.command('chat-lookup:Bad/Login');
+    assert(!chatReplies().length, 'chat lookup ignores invalid logins');
+    worker.command('chat-lookup:fixture-b');
+    assert(chatReplies().at(-1)?.error === 'login-needed' && chatReplies().at(-1).login === 'fixture-b', 'chat lookup needs a token');
     const claims = {iss: 'https://auth.42.fr/auth/realms/students-42', sub: 'fixture-subject',
         preferred_username: GLib.get_user_name(), exp: Date.now() / 1000 + 600};
     const encoded = GLib.base64_encode(ByteArray.fromString(JSON.stringify(claims)))
@@ -852,6 +922,8 @@ function selfTest() {
     assert(worker.readState().ids[0] === '123', 'native state reload');
     worker.fail('rate-limit', 75);
     const notBefore = worker.notBefore;
+    worker.command('chat-lookup:fixture-b');
+    assert(chatReplies().at(-1)?.error === 'rate-limited', 'chat lookup respects Retry-After');
     assert(worker.receive(JSON.stringify([row]), identity) && worker.nextPoll >= notBefore,
         'a parallel successful request cannot bypass Retry-After');
     worker.notBefore = 0;

@@ -1,6 +1,7 @@
 #!/usr/bin/gjs
 // Unit tests for chat.js. Run from anywhere: gjs tests/chat_test.js [name-filter]
-// Uses random high ports and a temporary state directory; never touches port 9000.
+// Uses random high ports and temporary state directories; never touches port 9000.
+// Lookups, DNS and the clock are fakes injected through the ChatService constructor.
 const {Gio, GLib} = imports.gi;
 const ByteArray = imports.byteArray;
 const System = imports.system;
@@ -13,12 +14,23 @@ let nextPort = 20000 + GLib.random_int_range(0, 20000);
 const port = () => nextPort++;
 const cleanups = [];
 const later = fn => cleanups.push(fn);
+const SEAT_HOST = seat => `${seat}.42gyeongsan.kr`;
+// Incoming connections from 127.0.0.1 are always 'local'; FCrDNS tests dial from a non-loopback address.
+const LAN = ByteArray.toString(GLib.spawn_command_line_sync('hostname -I')[1]).trim().split(/\s+/)
+    .find(ip => /^[0-9.]+$/.test(ip) && !ip.startsWith('127.')) ?? null;
 
 function sleep(ms) {
     return new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
         resolve();
         return GLib.SOURCE_REMOVE;
     }));
+}
+
+function idle(fn) {
+    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+        fn();
+        return GLib.SOURCE_REMOVE;
+    });
 }
 
 async function until(condition, label, ms = 3000) {
@@ -33,7 +45,15 @@ function assert(condition, label) {
     if (!condition) throw new Error(label);
 }
 
-// A raw line-based peer, standing in for chat.py or a hand-written attacker.
+function tempDir() {
+    const path = GLib.dir_make_tmp('pingoose-chat-test-XXXXXX');
+    later(() => GLib.spawn_command_line_sync(`rm -rf -- ${GLib.shell_quote(path)}`));
+    return path;
+}
+
+const hello = (login, name = login) => `\x1ePINGOOSE/1 ${JSON.stringify({login, name})}\n`;
+
+// A raw line-based peer, standing in for chat.py, another Pingoose or a hand-written attacker.
 function wrap(socket) {
     const peer = {socket, lines: [], closed: false};
     const input = new Gio.DataInputStream({base_stream: socket.get_input_stream(), close_base_stream: false});
@@ -54,6 +74,7 @@ function wrap(socket) {
     };
     peer.send = text => peer.sendBytes(ByteArray.fromString(text));
     peer.close = () => { try { socket.close(null); } catch (_) { /* Already closed. */ } };
+    peer.saw = text => peer.lines.some(line => line.includes(text));
     later(peer.close);
     return peer;
 }
@@ -68,6 +89,12 @@ function rawClient(target, {host = '127.0.0.1', local = null} = {}) {
     });
 }
 
+// Connects from the LAN address so the service sees a non-loopback peer.
+const lanClient = target => {
+    assert(LAN, 'needs a non-loopback IPv4 address');
+    return rawClient(target, {host: LAN, local: LAN});
+};
+
 function rawServer(listen, onPeer = () => {}) {
     const service = new Gio.SocketService();
     service.add_inet_port(listen, null);
@@ -80,16 +107,69 @@ function rawServer(listen, onPeer = () => {}) {
     });
     service.start();
     later(() => { service.stop(); service.close(); });
+    server.saw = text => server.peers.some(peer => peer.saw(text));
     return server;
 }
 
-function service(...args) {
-    const chat = new Chat.ChatService(...args);
+// A fake Pingoose that answers our hello with `login` (or runs onHello instead).
+function pingooseServer(listen, login, {onHello = null} = {}) {
+    return rawServer(listen, peer => {
+        peer.onLine = line => {
+            if (!line.startsWith('\x1ePINGOOSE/1 ') || peer.greeted) return;
+            peer.greeted = true;
+            if (onHello) onHello(peer);
+            else peer.send(hello(login));
+        };
+    });
+}
+
+function service(options) {
+    const chat = new Chat.ChatService(options);
     later(() => chat.destroy());
     return chat;
 }
 
-const incoming = (chat, key) => (chat.peer(key)?.history ?? []).filter(entry => entry.dir === 'in').map(entry => entry.text);
+function plainService(listen) {
+    return service({port: listen, stateDir: tempDir(), identity: {login: 'me', name: 'Me'}, requestLookup: () => {}});
+}
+
+// A ChatService with scripted lookups (`seats`), DNS (`reverse`, `forward`) and clock (`now`).
+function fixture({login = 'a', listen = true, peerPort = null, stateDir = null} = {}) {
+    const f = {calls: [], seats: {}, reverse: {}, forward: {}, now: 1e12, manual: false, pending: [], events: []};
+    f.port = port();
+    const table = (map, key, fallback) => typeof map === 'function' ? map(key) : map[key] ?? fallback;
+    f.answer = name => {
+        const seat = f.seats[name];
+        const reply = seat === undefined ? {error: 'not-found'} : seat?.error ? {error: seat.error}
+            : {seat, name: `Name ${name}`, avatar: false};
+        f.chat.lookupResult({type: 'chat-user', login: name, ...reply});
+    };
+    f.chat = service({
+        port: f.port,
+        peerPort: peerPort ?? f.port,
+        stateDir: stateDir ?? tempDir(),
+        identity: {login, name: login.toUpperCase()},
+        requestLookup: name => {
+            f.calls.push(name);
+            if (f.manual) f.pending.push(name);
+            else idle(() => f.answer(name));
+        },
+        dns: {
+            reverse: (ip, callback) => idle(() => callback(table(f.reverse, ip, null))),
+            forward: (host, callback) => idle(() => callback(table(f.forward, host, []))),
+        },
+        clock: () => f.now,
+    });
+    for (const signal of ['conversation-changed', 'conversation-moved', 'conversation-removed', 'entry-added',
+        'entry-changed', 'open-failed', 'notify'])
+        f.chat.connect(signal, (_chat, ...args) => f.events.push([signal, ...args]));
+    if (listen) f.chat.start();
+    return f;
+}
+
+const history = (chat, key) => chat.conversation(key)?.history ?? [];
+const incoming = (chat, key) => history(chat, key).filter(entry => entry.dir === 'in').map(entry => entry.text);
+const outgoing = (chat, key) => history(chat, key).filter(entry => entry.dir === 'out');
 
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
@@ -97,41 +177,41 @@ const test = (name, fn) => tests.push([name, fn]);
 // ① Transport safety
 test('transport: 5KB without newline closes the connection', async () => {
     const listen = port();
-    const chat = service(listen);
+    const chat = plainService(listen);
     chat.start();
     const client = await rawClient(listen);
     client.sendBytes(new Uint8Array(5000).fill(97));
     await until(() => client.closed, 'connection closed');
-    assert(!incoming(chat, 'localhost').length, 'nothing recorded');
+    assert(!incoming(chat, 'local').length, 'nothing recorded');
 });
 
 test('transport: Korean sent one byte at a time arrives as one line', async () => {
     const listen = port();
-    const chat = service(listen);
+    const chat = plainService(listen);
     chat.start();
     const client = await rawClient(listen);
     for (const byte of ByteArray.fromString('안녕하세요\n')) {
         client.sendBytes(new Uint8Array([byte]));
         await sleep(5);
     }
-    await until(() => incoming(chat, 'localhost').length, 'line received');
-    assert(incoming(chat, 'localhost').join('|') === '안녕하세요', `got ${incoming(chat, 'localhost')}`);
+    await until(() => incoming(chat, 'local').length, 'line received');
+    assert(incoming(chat, 'local').join('|') === '안녕하세요', `got ${incoming(chat, 'local')}`);
 });
 
 test('transport: invalid UTF-8 line is dropped, connection kept', async () => {
     const listen = port();
-    const chat = service(listen);
+    const chat = plainService(listen);
     chat.start();
     const client = await rawClient(listen);
     client.sendBytes(new Uint8Array([0xff, 0xfe, 10]));
     client.send('ok\n');
-    await until(() => incoming(chat, 'localhost').length, 'line received');
-    assert(incoming(chat, 'localhost').join('|') === 'ok' && !client.closed, `got ${incoming(chat, 'localhost')}`);
+    await until(() => incoming(chat, 'local').length, 'line received');
+    assert(incoming(chat, 'local').join('|') === 'ok' && !client.closed, `got ${incoming(chat, 'local')}`);
 });
 
 test('transport: third connection from the same IP is refused', async () => {
     const listen = port();
-    const chat = service(listen);
+    const chat = plainService(listen);
     chat.start();
     const first = await rawClient(listen);
     const second = await rawClient(listen);
@@ -143,7 +223,7 @@ test('transport: third connection from the same IP is refused', async () => {
 
 test('transport: no input for 10 seconds closes the connection', async () => {
     const listen = port();
-    const chat = service(listen);
+    const chat = plainService(listen);
     chat.start();
     const client = await rawClient(listen);
     await sleep(9000);
@@ -153,57 +233,317 @@ test('transport: no input for 10 seconds closes the connection', async () => {
 
 test('transport: HELLO and ACK are not rate limited, text is', async () => {
     const listen = port();
-    const chat = service(listen);
+    const chat = plainService(listen);
     chat.start();
     const client = await rawClient(listen);
-    let burst = '';
-    for (let i = 0; i < 20; i++) burst += `\x1ePINGOOSE/1 {}\n\x1eACK id${i}\n`;
+    let burst = hello('x');
+    for (let i = 0; i < 40; i++) burst += `\x1eACK id${i}\n`;
     client.send(`${burst}one\n`);
-    await until(() => incoming(chat, 'localhost').length === 1, 'text after control burst');
+    await until(() => incoming(chat, 'local').length === 1, 'text after control burst');
     await sleep(200);
     assert(!client.closed, 'control lines do not trip the limit');
-    assert(!incoming(chat, 'localhost').some(text => text.includes('\x1e')), 'control lines never shown');
+    assert(!incoming(chat, 'local').some(text => text.includes('\x1e')), 'control lines never shown');
     client.send('x\n'.repeat(12));
     await until(() => client.closed, 'text burst closes');
 });
 
 test('transport: regression A <-> B', async () => {
     const listen = port();
-    const b = service(listen);
+    const b = plainService(listen);
     b.start();
-    const a = service(listen);   // Not listening: only dials B on the same port.
-    assert(a.open('localhost') === 'localhost', 'open');
-    a.send('localhost', 'hi from a');
-    await until(() => incoming(b, 'localhost').includes('hi from a'), 'B got message');
-    b.send('localhost', 'hi from b');
-    await until(() => incoming(a, 'localhost').includes('hi from b'), 'A got reply');
+    const a = plainService(listen);   // Not listening: only dials B on the same port.
+    assert(a.open('localhost').key === 'local', 'open');
+    a.send('local', 'hi from a');
+    await until(() => incoming(b, 'local').includes('hi from a'), 'B got message');
+    b.send('local', 'hi from b');
+    await until(() => incoming(a, 'local').includes('hi from b'), 'A got reply');
 });
 
 test('transport: regression chat.py both directions', async () => {
     const listen = port();
-    const chat = service(listen);
+    const chat = plainService(listen);
     chat.start();
     const client = await rawClient(listen);
     client.send('from chat.py\n');
-    await until(() => incoming(chat, 'localhost').includes('from chat.py'), 'incoming plain line');
-    chat.send('localhost', 'to chat.py');
+    await until(() => incoming(chat, 'local').includes('from chat.py'), 'incoming plain line');
+    chat.send('local', 'to chat.py');
     await until(() => client.lines.includes('to chat.py'), 'reply on same connection');
+    assert(!client.lines.some(line => line.startsWith('\x1e')), 'no control lines towards chat.py');
 
     const other = port();
     const server = rawServer(other);
-    const dialer = service(other);
+    const dialer = plainService(other);
     dialer.open('localhost');
-    dialer.send('localhost', 'dialed');
-    await until(() => server.peers[0]?.lines.includes('dialed'), 'outgoing plain line');
+    dialer.send('local', 'dialed');
+    await until(() => server.peers[0]?.lines.includes('dialed'), 'outgoing plain line', 5000);
 });
 
 test('transport: regression port busy', async () => {
     const listen = port();
-    const first = service(listen);
+    const first = plainService(listen);
     first.start();
-    const second = service(listen);
+    const second = plainService(listen);
     second.start();
     assert(first.state === 'listening' && second.state === 'port-busy', `${first.state}/${second.state}`);
+});
+
+// ②-a Lookup, verification and the send gate
+test('verify 1: C at B\'s old seat answering login b never receives the message', async () => {
+    const cPort = port();
+    let f = null;
+    const c = pingooseServer(cPort, 'b', {onHello: peer => {
+        // By the time C answers, our lookup is stale and B has moved on.
+        f.now += 61000;
+        f.seats.b = 'c7r7s7';
+        peer.send(hello('b'));
+    }});
+    f = fixture({listen: false, peerPort: cPort});
+    f.seats.b = 'c2r3s4';
+    f.forward[SEAT_HOST('c2r3s4')] = ['127.0.0.1'];
+    assert(f.chat.open('b').key === 'b', 'open by login');
+    assert(f.chat.send('b', 'secret for b'), 'queued');
+    await until(() => c.peers[0]?.greeted, 'C contacted');
+    await until(() => f.calls.length === 2, 'stale lookup refreshed');
+    await sleep(300);
+    assert(!c.saw('secret'), 'message not sent to C');
+    assert(f.chat.conversation('b').trust !== 'match', 'not a seat match');
+    assert(outgoing(f.chat, 'b')[0].state !== 'sent' && outgoing(f.chat, 'b')[0].state !== 'legacy', 'not reported as sent');
+});
+
+test('verify 1 (control): B at the looked-up seat answering b receives the message', async () => {
+    const bPort = port();
+    const b = pingooseServer(bPort, 'b');
+    const f = fixture({listen: false, peerPort: bPort});
+    f.seats.b = 'c2r3s4';
+    f.forward[SEAT_HOST('c2r3s4')] = ['127.0.0.1'];
+    f.chat.open('b');
+    f.chat.send('b', 'hello b');
+    await until(() => b.saw('hello b'), 'B got the message');
+    const conv = f.chat.conversation('b');
+    assert(conv.trust === 'match' && conv.login === 'b' && conv.name === 'Name b' && conv.online, 'seat match shown');
+});
+
+test('verify 2: C answering login c is dropped, re-looked up once, nothing sent', async () => {
+    const cPort = port();
+    const c = pingooseServer(cPort, 'c');
+    const f = fixture({listen: false, peerPort: cPort});
+    f.seats.b = 'c2r3s4';
+    f.forward[SEAT_HOST('c2r3s4')] = ['127.0.0.1'];
+    f.chat.open('b');
+    f.chat.send('b', 'secret for b');
+    await until(() => c.peers[0]?.closed, 'C disconnected');
+    await until(() => f.calls.length === 2, 'forced re-lookup');
+    await sleep(300);
+    assert(f.calls.length === 2, 'only one re-lookup');
+    assert(!c.saw('secret'), 'message not sent to C');
+    assert(f.chat.conversation('b').trust !== 'match', 'not a seat match');
+});
+
+test('verify 3: reverse DNS outside the cluster domain stays unverified', async () => {
+    const f = fixture();
+    f.seats.b = 'c2r3s4';
+    f.reverse[LAN] = 'c2r3s4.attacker.test';
+    f.forward[SEAT_HOST('c2r3s4')] = [LAN];
+    const client = await lanClient(f.port);
+    client.send(`${hello('b')}hi\n`);
+    await until(() => incoming(f.chat, LAN).includes('hi'), 'kept under the IP key');
+    await sleep(200);
+    assert(!f.chat.conversation('b'), 'not merged into b');
+    assert(f.chat.conversation(LAN).trust === 'claimed' && f.chat.conversation(LAN).claimedLogin === 'b', 'shown as claimed');
+    assert(f.chat.conversation(LAN).request, 'message request');
+    assert(!f.events.some(([signal]) => signal === 'notify'), 'no banner');
+});
+
+test('verify 3: forward DNS not matching the source IP stays unverified', async () => {
+    const f = fixture();
+    f.seats.b = 'c2r3s4';
+    f.reverse[LAN] = 'C2R3S4.42gyeongsan.kr.';
+    f.forward[SEAT_HOST('c2r3s4')] = ['10.255.255.1'];
+    const client = await lanClient(f.port);
+    client.send(`${hello('b')}hi\n`);
+    await until(() => incoming(f.chat, LAN).includes('hi'), 'kept under the IP key');
+    await sleep(200);
+    assert(!f.chat.conversation('b') && !f.chat.conversation('c2r3s4'), 'neither login nor seat');
+    assert(f.chat.conversation(LAN).trust === 'claimed', 'claimed');
+});
+
+test('verify 3 (control): FCrDNS and lookup agree -> moved to b with a banner', async () => {
+    const f = fixture();
+    f.seats.b = 'c2r3s4';
+    f.reverse[LAN] = 'c2r3s4.42gyeongsan.kr';
+    f.forward[SEAT_HOST('c2r3s4')] = [LAN];
+    const client = await lanClient(f.port);
+    client.send(`${hello('b')}hi\n`);
+    await until(() => incoming(f.chat, 'b').includes('hi'), 'moved into b');
+    const conv = f.chat.conversation('b');
+    assert(conv.trust === 'match' && conv.seat === 'c2r3s4' && conv.online && !conv.request, 'seat match');
+    assert(f.events.some(([signal, from, to]) => signal === 'conversation-moved' && from === 'c2r3s4' && to === 'b'), 'moved signal');
+    assert(f.events.some(([signal, key, entry]) => signal === 'notify' && key === 'b' && entry.text === 'hi'), 'banner');
+    await until(() => client.saw('PINGOOSE/1'), 'hello answered');
+});
+
+test('verify 4: localhost claiming b is not merged into b', async () => {
+    const f = fixture();
+    f.seats.b = 'c2r3s4';
+    f.chat.open('b');   // An existing b conversation must stay untouched.
+    const client = await rawClient(f.port);
+    client.send(`${hello('b')}from localhost\n`);
+    await until(() => incoming(f.chat, 'local').includes('from localhost'), 'kept under local');
+    assert(!incoming(f.chat, 'b').length, 'b has no incoming entries');
+    assert(f.chat.conversation('local').trust === 'local', 'local trust');
+});
+
+test('verify 5: a connection replaced during lookup is not verified by the old result', async () => {
+    const f = fixture();
+    f.manual = true;
+    f.seats.b = 'c2r3s4';
+    f.reverse[LAN] = SEAT_HOST('c2r3s4');
+    f.forward[SEAT_HOST('c2r3s4')] = [LAN];
+    const first = await lanClient(f.port);
+    first.send(`${hello('b')}one\n`);
+    await until(() => f.pending.length === 1, 'lookup pending');
+    first.close();
+    await until(() => !f.chat.conversation('c2r3s4')?.online, 'first connection gone');
+    const second = await lanClient(f.port);
+    second.send('two\n');
+    await until(() => incoming(f.chat, 'c2r3s4').includes('two'), 'second connection recorded');
+    f.answer(f.pending.shift());
+    await sleep(200);
+    assert(!incoming(f.chat, 'b').length, 'nothing moved into b');
+    assert(incoming(f.chat, 'c2r3s4').join('|') === 'one|two', 'both stay on the seat');
+    assert(f.chat.conversation('c2r3s4').trust !== 'match', 'seat not matched');
+});
+
+test('verify 6: with a verified and an unverified connection, only the verified one is used', async () => {
+    const xPort = port();
+    const x = rawServer(xPort);   // Accepts but never answers hello: unverified.
+    const f = fixture({peerPort: xPort});
+    f.seats.b = 'c2r3s4';
+    f.reverse[LAN] = SEAT_HOST('c2r3s4');
+    f.forward[SEAT_HOST('c2r3s4')] = [LAN];
+    f.manual = true;
+    f.chat.open('b');
+    f.chat.send('b', 'only for b');
+    await until(() => f.pending.length === 1, 'gate lookup pending');
+    // B's incoming hello shares the gate's lookup, so the gate's (unverified) connection
+    // is attached after B's verified one: picking the latest connection would be wrong.
+    const b = await lanClient(f.port);
+    b.send(hello('b'));
+    await until(() => f.chat.conversation('c2r3s4')?.trust === 'checking', 'incoming claim waiting on lookup');
+    f.answer(f.pending.shift());
+    await until(() => b.saw('only for b'), 'sent over the verified connection');
+    await until(() => x.peers[0]?.saw('PINGOOSE/1'), 'unverified connection open');
+    f.chat.send('b', 'second');
+    await until(() => b.saw('second'), 'later messages too');
+    await sleep(200);
+    assert(!x.saw('only for b') && !x.saw('second'), 'nothing over the unverified one');
+});
+
+test('verify 7: lookup 429 sends nothing and shows waiting', async () => {
+    const bPort = port();
+    const b = pingooseServer(bPort, 'b');
+    const f = fixture({listen: false, peerPort: bPort});
+    f.seats.b = {error: 'rate-limited'};
+    f.forward[SEAT_HOST('c2r3s4')] = ['127.0.0.1'];
+    f.chat.open('b');
+    f.chat.send('b', 'later');
+    await until(() => f.chat.conversation('b').trust === 'waiting', 'waiting');
+    await sleep(200);
+    assert(!b.peers.length, 'no connection made');
+    assert(outgoing(f.chat, 'b')[0].state === 'waiting', 'entry waiting');
+    assert(f.events.some(([signal, input, reason]) => signal === 'open-failed' && input === 'b' && reason === 'rate-limited'), 'open-failed');
+});
+
+test('verify 8: 100 random hellos -> at most 5 incoming lookups per minute', async () => {
+    const f = fixture();
+    let seat = 0;
+    f.reverse = () => SEAT_HOST(`c${++seat}r1s1`);   // Every connection looks like a new seat.
+    f.forward = () => [LAN];
+    for (let i = 0; i < 100; i++) {
+        const client = await lanClient(f.port);
+        client.send(hello(`spam${i}x${GLib.random_int_range(0, 1e6)}`));
+        await sleep(15);
+        client.close();
+        await sleep(5);
+    }
+    await sleep(300);
+    assert(f.calls.length === 5, `incoming lookups: ${f.calls.length}`);
+    // Lookups for conversations I open still have their own share.
+    f.seats.me2 = null;
+    f.chat.open('me2');
+    await until(() => f.calls.includes('me2'), 'own lookup not starved');
+});
+
+test('verify 8: the same seat gets at most 1 incoming lookup per minute', async () => {
+    const f = fixture();
+    f.reverse[LAN] = SEAT_HOST('c2r3s4');
+    f.forward[SEAT_HOST('c2r3s4')] = [LAN];
+    for (let i = 0; i < 20; i++) {
+        const client = await lanClient(f.port);
+        client.send(hello(`spam${i}`));
+        await sleep(15);
+        client.close();
+        await sleep(5);
+    }
+    await sleep(300);
+    assert(f.calls.length === 1, `same-seat lookups: ${f.calls.length}`);
+});
+
+test('verify 8: a second hello closes the connection', async () => {
+    const f = fixture();
+    const client = await rawClient(f.port);
+    client.send(hello('x'));
+    await until(() => client.saw('PINGOOSE/1'), 'first hello answered');
+    client.send(hello('y'));
+    await until(() => client.closed, 'second hello closes');
+});
+
+test('verify 9: seatOf', async () => {
+    assert(Chat.seatOf('C2R3S4.42gyeongsan.kr.') === 'c2r3s4', 'fqdn with dot');
+    assert(Chat.seatOf('c2r3s4') === 'c2r3s4', 'bare seat');
+    assert(Chat.seatOf('c2r3s4.attacker.test') === null, 'other domain');
+    assert(Chat.seatOf('c2r3s4.42gyeongsan.kr.evil') === null, 'suffix trick');
+    assert(Chat.seatOf('x.c2r3s4.42gyeongsan.kr') === null, 'prefix trick');
+    assert(Chat.seatOf(null) === null && Chat.seatOf('') === null, 'empty');
+});
+
+test('open: input validation and kinds', async () => {
+    const f = fixture({listen: false});
+    assert(f.chat.open('Bad Login!').error === 'invalid', 'invalid');
+    assert(f.events.some(([signal, input, reason]) => signal === 'open-failed' && input === 'Bad Login!' && reason === 'invalid'), 'open-failed invalid');
+    assert(f.chat.open('C2R3S4').key === 'c2r3s4' && f.chat.conversation('c2r3s4').kind === 'seat', 'seat');
+    assert(f.chat.open('B').key === 'b' && f.chat.conversation('b').kind === 'login', 'login lowercased');
+    assert(f.chat.conversation('b').trust === 'checking', 'login starts checking');
+    assert(f.chat.open('localhost').key === 'local' && f.chat.conversation('local').kind === 'local', 'local');
+});
+
+test('open: unknown login and absent login report open-failed', async () => {
+    const f = fixture({listen: false});
+    f.seats.away = null;
+    f.chat.open('nobody');
+    f.chat.open('away');
+    await until(() => f.events.filter(([signal]) => signal === 'open-failed').length === 2, 'two failures');
+    assert(f.events.some(([s, input, reason]) => s === 'open-failed' && input === 'nobody' && reason === 'not-found'), 'not-found');
+    assert(f.events.some(([s, input, reason]) => s === 'open-failed' && input === 'away' && reason === 'absent'), 'absent');
+    assert(f.chat.conversation('away').trust === 'absent', 'absent trust');
+});
+
+test('lookup: concurrent requests are merged and successes cached for 60s', async () => {
+    const f = fixture({listen: false});
+    f.manual = true;
+    f.seats.b = null;
+    f.chat.open('b');
+    f.chat.send('b', 'x');
+    await sleep(50);
+    assert(f.calls.length === 1, `merged: ${f.calls.length}`);
+    f.answer(f.pending.shift());
+    await sleep(50);
+    f.chat.send('b', 'y');
+    await sleep(50);
+    assert(f.calls.length === 1, 'cached');
+    f.now += 61000;
+    f.chat.send('b', 'z');
+    await until(() => f.calls.length === 2, 'expired after 60s');
 });
 
 async function main() {

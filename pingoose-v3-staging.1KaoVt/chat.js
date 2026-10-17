@@ -1,59 +1,106 @@
 // Seat-to-seat chat: newline-delimited UTF-8 over TCP, compatible with chat.py.
 // Pure Gio (no Shell imports) so it can also be exercised from a plain gjs script.
+// Design: CHAT.md. What this guarantees is "the claimed login sits at this seat", not identity.
 const {Gio, GLib} = imports.gi;
 const Signals = imports.signals;
 const ByteArray = imports.byteArray;
 
 var PORT = 9000;
 var DOMAIN = '42gyeongsan.kr';
-var SEAT = /^c[0-9]+r[0-9]+s[0-9]+$/i;
+const SEAT = /^c[0-9]+r[0-9]+s[0-9]+$/;
+const SEAT_HOST = /^(c[0-9]+r[0-9]+s[0-9]+)\.42gyeongsan\.kr$/;
+const LOGIN = /^[a-z0-9_-]{1,64}$/;
 const MAX_LINE = 4096;
+const MAX_TEXT = 1000;
+const MAX_NAME = 128;
 const MAX_CONNECTIONS = 8;
 const MAX_PER_IP = 2;
 const FIRST_LINE_TIMEOUT = 10;
 const IDLE_TIMEOUT = 600;
 const CONNECT_TIMEOUT = 3;
+const HELLO_TIMEOUT = 3;
 const LINES_PER_SECOND = 5;
+const LOOKUP_TIMEOUT = 5;
+const LOOKUP_FRESH = 60000;
+const NOT_FOUND_TTL = 30000;
+const LOOKUPS_PER_MINUTE = 10;
+const INCOMING_LOOKUPS_PER_MINUTE = 5;
+const WAITING_RETRY = 30;
+const MAX_HISTORY = 200;
 // Control lines start with RS and are never shown; HELLO and ACK do not count towards the rate limit.
 const CONTROL = '\x1e';
+const HELLO = '\x1ePINGOOSE/1 ';
 const UNMETERED = /^\x1e(PINGOOSE\/|ACK )/;
-const MAX_HISTORY = 200;
-const HOST = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
+const ID_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789';
 
-// Conversation key for a host: "c2r3s4" for cluster seats, otherwise the host itself.
-function peerKey(host) {
-    host = host.toLowerCase().replace(/\.$/, '');
-    if (['localhost', '127.0.0.1', '::1'].includes(host)) return 'localhost';
-    const label = host.split('.')[0];
-    if (SEAT.test(label) && (host === label || host.endsWith(`.${DOMAIN}`))) return label;
-    return host;
+// Cluster seat of a host name ('C2R3S4.42gyeongsan.kr.' -> 'c2r3s4'), or null.
+function seatOf(host) {
+    const name = String(host ?? '').toLowerCase().replace(/\.$/, '');
+    if (SEAT.test(name)) return name;
+    return SEAT_HOST.exec(name)?.[1] ?? null;
 }
 
-// "c2r3s4" -> {key: 'c2r3s4', host: 'c2r3s4.42gyeongsan.kr'}; null when unusable.
-function normalizePeer(input) {
-    const host = String(input ?? '').trim().toLowerCase().replace(/\.$/, '');
-    if (!host || host.length > 253) return null;
-    if (SEAT.test(host)) return {key: host.toLowerCase(), host: `${host}.${DOMAIN}`};
-    if (!HOST.test(host) && !Gio.InetAddress.new_from_string(host)) return null;
-    const key = peerKey(host);
-    return {key, host: key === 'localhost' ? '127.0.0.1' : host};
+function randomId() {
+    let id = '';
+    for (let i = 0; i < 12; i++) id += ID_CHARS[GLib.random_int_range(0, ID_CHARS.length)];
+    return id;
 }
 
-function now() {
-    return GLib.DateTime.new_now_local().format('%H:%M');
+function parseHello(text) {
+    let hello;
+    try { hello = JSON.parse(text.slice(HELLO.length)); } catch (_) { return null; }
+    if (!hello || typeof hello !== 'object' || Array.isArray(hello)) return null;
+    if (typeof hello.login !== 'string' || !LOGIN.test(hello.login)) return null;
+    if (hello.name !== undefined && (typeof hello.name !== 'string' || hello.name.length > MAX_NAME)) return null;
+    return {login: hello.login};
+}
+
+function systemDns(cancel) {
+    return {
+        reverse(ip, callback) {
+            Gio.Resolver.get_default().lookup_by_address_async(Gio.InetAddress.new_from_string(ip), cancel, (resolver, result) => {
+                let name = null;
+                try { name = resolver.lookup_by_address_finish(result); } catch (_) { /* No PTR. */ }
+                callback(name);
+            });
+        },
+        forward(host, callback) {
+            Gio.Resolver.get_default().lookup_by_name_async(host, cancel, (resolver, result) => {
+                let addresses = [];
+                try { addresses = resolver.lookup_by_name_finish(result).map(address => address.to_string()); } catch (_) { /* No address. */ }
+                callback(addresses);
+            });
+        },
+    };
 }
 
 var ChatService = class ChatService {
-    constructor(port = PORT) {
+    // dns, clock and peerPort exist for tests; the extension passes only the §12 options.
+    constructor({port = PORT, stateDir = null, identity = null, requestLookup = () => {},
+        dns = null, clock = () => Date.now(), peerPort = null} = {}) {
         this.port = port;
         this.state = 'stopped';
-        this._peers = new Map();
+        this.seat = seatOf(GLib.get_host_name());
+        this._stateDir = stateDir;
+        this._identity = identity;
+        this._requestLookup = requestLookup;
         this._cancel = new Gio.Cancellable();
-        this._connections = 0;
-        this._perIp = new Map();
+        this._dns = dns ?? systemDns(this._cancel);
+        this._now = clock;
+        this._peerPort = peerPort ?? port;
+        this._avatarDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'pingoose']);
+        this._convs = new Map();
         this._open = new Set();
+        this._perIp = new Map();
+        this._timers = new Set();
+        this._cache = new Map();
+        this._inflight = new Map();
+        this._budget = [];
+        this._sources = new Map();
         this._destroyed = false;
     }
+
+    // --- §12.1 lifetime -------------------------------------------------------------------------
 
     start() {
         this._stopService();
@@ -74,144 +121,427 @@ var ChatService = class ChatService {
         this._setState('listening');
     }
 
-    get peers() {
-        return [...this._peers.values()].sort((a, b) => b.activity - a.activity);
+    retryListen() {
+        this.start();
     }
 
-    get unread() {
-        let total = 0;
-        for (const peer of this._peers.values()) total += peer.unread;
-        return total;
+    setIdentity(identity) {
+        this._identity = identity;
     }
 
-    peer(key) {
-        return this._peers.get(key) ?? null;
-    }
-
-    // Starts (or reuses) a conversation; returns its key, or null for bad input.
-    open(input) {
-        const target = normalizePeer(input);
-        if (!target) return null;
-        const peer = this._peer(target.key, target.host);
-        if (!peer.connections.length && !peer.connecting) this._connect(peer);
-        this.emit('peer-changed', peer.key);
-        return peer.key;
-    }
-
-    send(key, text) {
-        const peer = this._peers.get(key);
-        text = String(text ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, MAX_LINE);
-        if (!peer || !text) return false;
-        peer.queue.push(text);
-        this._record(peer, 'out', text);
-        if (peer.connections.length) this._flush(peer);
-        else if (!peer.connecting) this._connect(peer);
-        return true;
-    }
-
-    markRead(key) {
-        const peer = this._peers.get(key);
-        if (!peer?.unread) return;
-        peer.unread = 0;
-        this.emit('peer-changed', key);
-    }
-
-    close(key) {
-        const peer = this._peers.get(key);
-        if (!peer) return;
-        this._peers.delete(key);
-        for (const conn of [...peer.connections]) this._drop(peer, conn);
-        this.emit('peer-changed', key);
+    // A {type: 'chat-user'} message from the helper, passed through untouched by the extension.
+    lookupResult(message) {
+        if (this._destroyed || message?.type !== 'chat-user' || typeof message.login !== 'string') return;
+        const login = message.login;
+        const pending = this._inflight.get(login);
+        if (!pending) return;
+        const now = this._now();
+        let result;
+        if (message.error) {
+            result = {login, error: ['not-found', 'login-needed', 'rate-limited'].includes(message.error) ? message.error : 'rate-limited'};
+            if (result.error === 'not-found') this._cache.set(login, {result, fetched: now, expires: now + NOT_FOUND_TTL});
+        } else {
+            result = {login, seat: seatOf(message.seat), name: typeof message.name === 'string' ? message.name.slice(0, MAX_NAME) : null,
+                avatar: message.avatar ? GLib.build_filenamev([this._avatarDir, `chat-avatar-${login}`]) : null};
+            this._cache.set(login, {result, fetched: now, expires: now + LOOKUP_FRESH});
+        }
+        this._settleLookup(login, result);
     }
 
     destroy() {
         this._destroyed = true;
         this._cancel.cancel();
         for (const conn of [...this._open]) this._release(conn);
-        this._peers.clear();
+        for (const id of this._timers) GLib.source_remove(id);
+        this._timers.clear();
+        this._inflight.clear();
         this._stopService();
         this.disconnectAll();
     }
 
-    _stopService() {
-        if (!this._service) return;
-        this._service.stop();
-        this._service.close();
-        this._service = null;
+    // --- §12.2 state ----------------------------------------------------------------------------
+
+    get unread() {
+        let total = 0;
+        for (const conv of this._convs.values()) if (!conv.request) total += conv.unread;
+        return total;
     }
+
+    get conversations() {
+        return [...this._convs.values()].sort((a, b) => b.lastActivity - a.lastActivity);
+    }
+
+    conversation(key) {
+        return this._convs.get(key) ?? null;
+    }
+
+    // --- §12.3 commands -------------------------------------------------------------------------
+
+    open(input) {
+        const text = String(input ?? '').trim().toLowerCase();
+        let conv;
+        if (text === 'localhost' || text === 'local') {
+            conv = this._conversation('local', 'local');
+        } else if (seatOf(text)) {
+            conv = this._conversation(seatOf(text), 'seat', {seat: seatOf(text)});
+        } else if (LOGIN.test(text)) {
+            conv = this._conversation(text, 'login');
+        } else {
+            this.emit('open-failed', input, 'invalid');
+            return {error: 'invalid'};
+        }
+        conv.request = false;
+        conv._input = input;
+        this._changed(conv);
+        if (!this._sender(conv)) this._dial(conv);
+        return {key: conv.key};
+    }
+
+    send(key, text) {
+        const conv = this._convs.get(key);
+        // Control characters would let a message pose as a protocol line.
+        text = String(text ?? '').replace(/[\r\n]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, MAX_TEXT);
+        if (!conv || !text) return false;
+        conv.request = false;
+        const entry = this._entry(conv, 'out', text, null, 'sending');
+        conv._outbox.push(entry);
+        this._flush(conv);
+        return true;
+    }
+
+    markRead(key) {
+        const conv = this._convs.get(key);
+        if (!conv?.unread) return;
+        conv.unread = 0;
+        this._changed(conv);
+    }
+
+    remove(key) {
+        const conv = this._convs.get(key);
+        if (!conv) return;
+        this._convs.delete(key);
+        for (const conn of [...conv._conns]) this._drop(conn);
+        this._clearTimer(conv._retry);
+        this.emit('conversation-removed', key);
+    }
+
+    // --- internals: conversations ---------------------------------------------------------------
 
     _setState(state) {
         this.state = state;
         this.emit('server-state', state);
     }
 
-    _peer(key, host) {
-        let peer = this._peers.get(key);
-        if (!peer) {
-            peer = {key, host, connections: [], queue: [], writing: false, connecting: false,
-                history: [], unread: 0, activity: Date.now()};
-            this._peers.set(key, peer);
-        } else if (host && !peer.host) {
-            peer.host = host;
-        }
-        return peer;
+    _conversation(key, kind, fields = {}) {
+        let conv = this._convs.get(key);
+        if (conv) return conv;
+        conv = {key, kind, trust: kind === 'login' ? 'checking' : kind === 'local' ? 'local' : 'seat',
+            login: null, claimedLogin: null, name: null, avatar: null, seat: null, online: false, request: false,
+            unread: 0, lastActivity: Date.now(), history: [],
+            _conns: [], _outbox: [], _dialing: false, _retry: 0, _input: null, ...fields};
+        this._convs.set(key, conv);
+        return conv;
     }
 
-    _alive(peer) {
-        return !this._destroyed && this._peers.get(peer.key) === peer;
+    _alive(conv) {
+        return !this._destroyed && this._convs.get(conv.key) === conv;
     }
 
-    _record(peer, dir, text) {
-        const entry = {dir, text, time: now()};
-        peer.history.push(entry);
-        if (peer.history.length > MAX_HISTORY) peer.history.splice(0, peer.history.length - MAX_HISTORY);
-        peer.activity = Date.now();
-        if (dir === 'in') peer.unread++;
-        this.emit('message', peer.key, entry);
+    // Every DNS, lookup and timer callback re-checks this: a result is only ever for the
+    // connection it was started for, and only while that connection is still attached.
+    _usable(conn) {
+        return !this._destroyed && !conn.closed && !!conn.conv && this._alive(conn.conv) && conn.conv._conns.includes(conn);
     }
 
-    _connect(peer) {
-        if (!peer.host || this._connections >= MAX_CONNECTIONS) return;
-        peer.connecting = true;
-        this.emit('peer-changed', peer.key);
-        // Own deadline: SocketClient's timeout would also apply to every later read on the socket.
-        const cancel = new Gio.Cancellable();
-        const abort = this._cancel.connect(() => cancel.cancel());
-        let deadline = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, CONNECT_TIMEOUT, () => {
-            deadline = 0;
-            cancel.cancel();
+    _changed(conv) {
+        conv.online = conv._conns.some(conn => conv.kind !== 'login' || conn.verified);
+        if (this._alive(conv)) this.emit('conversation-changed', conv.key);
+    }
+
+    _setTrust(conv, trust) {
+        conv.trust = trust;
+        if (trust !== 'match') conv.login = conv.name = conv.avatar = null;
+        this._changed(conv);
+    }
+
+    _entry(conv, dir, text, conn, state = null) {
+        const entry = {id: randomId(), connId: conn?.id ?? null, dir, text, ts: Date.now(), state};
+        conv.history.push(entry);
+        if (conv.history.length > MAX_HISTORY) conv.history.splice(0, conv.history.length - MAX_HISTORY);
+        conv.lastActivity = entry.ts;
+        if (dir === 'in') conv.unread++;
+        this.emit('entry-added', conv.key, entry);
+        if (dir === 'in' && !conv.request && ['match', 'local', 'seat'].includes(conv.trust))
+            this.emit('notify', conv.key, entry);
+        this._changed(conv);
+        return entry;
+    }
+
+    _setEntry(conv, entry, state) {
+        if (entry.state === state) return;
+        entry.state = state;
+        this.emit('entry-changed', conv.key, entry.id);
+    }
+
+    _timeout(seconds, fn) {
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, seconds * 1000, () => {
+            this._timers.delete(id);
+            fn();
             return GLib.SOURCE_REMOVE;
         });
-        const client = new Gio.SocketClient();
-        client.connect_to_host_async(peer.host, this.port, cancel, (_client, result) => {
-            let socket = null, error = null;
-            try { socket = client.connect_to_host_finish(result); } catch (e) { error = e; }
-            if (deadline) GLib.source_remove(deadline);
-            this._cancel.disconnect(abort);
+        this._timers.add(id);
+        return id;
+    }
+
+    _clearTimer(id) {
+        if (!id || !this._timers.delete(id)) return;
+        GLib.source_remove(id);
+    }
+
+    // --- internals: lookups (§5) ----------------------------------------------------------------
+
+    // callback({login, seat, name, avatar} | {login, error}); merged per login, cached, budgeted.
+    _lookup(login, {incoming = false, source = null, force = false}, callback) {
+        const now = this._now();
+        if (force) this._cache.delete(login);
+        const cached = this._cache.get(login);
+        if (cached && now < cached.expires) {
+            callback(cached.result);
+            return;
+        }
+        const pending = this._inflight.get(login);
+        if (pending) {
+            pending.callbacks.push(callback);
+            return;
+        }
+        this._budget = this._budget.filter(use => now - use.at < 60000);
+        const incomingUsed = this._budget.filter(use => use.incoming).length;
+        const lastFromSource = this._sources.get(source);
+        if (this._budget.length >= LOOKUPS_PER_MINUTE ||
+            (incoming && (incomingUsed >= INCOMING_LOOKUPS_PER_MINUTE || (lastFromSource !== undefined && now - lastFromSource < 60000)))) {
+            callback({login, error: 'rate-limited'});
+            return;
+        }
+        this._budget.push({at: now, incoming});
+        if (incoming) this._sources.set(source, now);
+        const timer = this._timeout(LOOKUP_TIMEOUT, () => this._settleLookup(login, {login, error: 'timeout'}));
+        this._inflight.set(login, {callbacks: [callback], timer});
+        this._requestLookup(login);
+    }
+
+    _settleLookup(login, result) {
+        const pending = this._inflight.get(login);
+        if (!pending) return;
+        this._inflight.delete(login);
+        this._clearTimer(pending.timer);
+        for (const callback of pending.callbacks) {
             if (this._destroyed) return;
-            peer.connecting = false;
-            if (!this._alive(peer)) {
-                if (socket) this._closeStream({socket});
+            callback(result);
+        }
+    }
+
+    _fresh(login, seat) {
+        const cached = this._cache.get(login);
+        return !!cached && !cached.result.error && cached.result.seat === seat && this._now() - cached.fetched <= LOOKUP_FRESH;
+    }
+
+    // --- internals: dialing and the send gate (§4.4) --------------------------------------------
+
+    _dial(conv) {
+        if (this._destroyed || conv._dialing) return;
+        if (conv.kind === 'login') {
+            this._gate(conv);
+            return;
+        }
+        const target = conv.kind === 'local' ? 'local' : conv.seat;
+        if (!target) {
+            // An unverified IP is never dialled back.
+            this._undeliverable(conv);
+            return;
+        }
+        conv._dialing = true;
+        this._connect(target, conn => {
+            conv._dialing = false;
+            if (!this._alive(conv)) {
+                if (conn) this._release(conn);
                 return;
             }
-            if (!socket || this._connections >= MAX_CONNECTIONS) {
-                if (socket) this._closeStream({socket});
-                const lost = peer.queue.length;
-                peer.queue = [];
-                const reason = !socket && !deadline && cancel.is_cancelled() ? 'timed out' : error?.message ?? 'too many connections';
-                this._record(peer, 'sys', `연결 실패: ${reason}${lost ? ` (${lost}개 전송 안 됨)` : ''}`);
-                this.emit('peer-changed', peer.key);
+            if (!conn) {
+                this._entry(conv, 'sys', '자리에 없거나 Pingoose가 꺼져 있어요', null);
+                this._undeliverable(conv);
                 return;
             }
-            this._connections++;
-            this._record(peer, 'sys', `${peer.host} 연결됨`);
-            this._attach(peer, this._wrap(socket, null));
+            this._attach(conv, conn);
+            this._write(conn, this._hello());
+            this._entry(conv, 'sys', `${conv.key} 연결됨`, conn);
+            this._flush(conv);
         });
     }
 
+    _gate(conv) {
+        conv._dialing = true;
+        this._clearTimer(conv._retry);
+        if (conv.trust !== 'match' || !conv.online) this._setTrust(conv, 'checking');
+        let settled = false;
+        const fail = reason => {
+            if (settled || !this._alive(conv)) return;
+            settled = true;
+            conv._dialing = false;
+            // Another (incoming) connection may have been verified meanwhile.
+            if (this._sender(conv)) {
+                this._flush(conv);
+                return;
+            }
+            this._gateFailed(conv, reason);
+        };
+        const attempt = (seat, forced) => this._connect(seat, conn => {
+            if (!this._alive(conv)) {
+                if (conn) this._release(conn);
+                return;
+            }
+            if (!conn) {
+                fail('unreachable');
+                return;
+            }
+            this._attach(conv, conn);
+            const wait = this._timeout(HELLO_TIMEOUT, () => {
+                // chat.py never answers; login conversations deliberately leave it out.
+                this._drop(conn);
+                fail('unreachable');
+            });
+            conn.onLost = () => {
+                this._clearTimer(wait);
+                fail('unreachable');
+            };
+            conn.onHello = hello => {
+                this._clearTimer(wait);
+                conn.onLost = null;
+                const same = hello.login === conv.key;
+                if (same && this._fresh(conv.key, seat)) {
+                    settled = true;
+                    conv._dialing = false;
+                    this._verify(conn, this._cache.get(conv.key).result);
+                    return;
+                }
+                if (!same) this._drop(conn);
+                if (forced) {
+                    if (same) this._drop(conn);
+                    fail('mismatch');
+                    return;
+                }
+                if (!same) this._entry(conv, 'sys', '그 자리에 다른 사람이 있어요. 다시 찾아볼게요', null);
+                // One forced re-lookup per new connection, never per message.
+                this._lookup(conv.key, {force: true}, result => {
+                    if (!this._alive(conv) || settled) return;
+                    if (same && !this._usable(conn)) {
+                        fail('unreachable');
+                        return;
+                    }
+                    if (same && !result.error && result.seat === seat) {
+                        settled = true;
+                        conv._dialing = false;
+                        this._verify(conn, result);
+                        return;
+                    }
+                    if (same) this._drop(conn);
+                    if (result.error) fail(result.error);
+                    else if (!result.seat) fail('absent');
+                    else if (result.seat !== seat) attempt(result.seat, true);
+                    else fail('mismatch');
+                });
+            };
+            this._write(conn, this._hello());
+        });
+        this._lookup(conv.key, {}, result => {
+            if (!this._alive(conv)) return;
+            if (result.error) fail(result.error);
+            else if (!result.seat) fail('absent');
+            else attempt(result.seat, false);
+        });
+    }
+
+    _gateFailed(conv, reason) {
+        const login = conv.key;
+        if (reason === 'rate-limited' || reason === 'timeout' || reason === 'login-needed') {
+            this._setTrust(conv, 'waiting');
+            for (const entry of conv._outbox) this._setEntry(conv, entry, 'waiting');
+            if (reason === 'login-needed') this._entry(conv, 'sys', '인트라 로그인이 필요해요', null);
+            if (reason !== 'timeout') this.emit('open-failed', conv._input ?? login, reason);
+            if (conv._outbox.length && reason !== 'login-needed')
+                conv._retry = this._timeout(WAITING_RETRY, () => { conv._retry = 0; if (conv._outbox.length) this._dial(conv); });
+            return;
+        }
+        this._setTrust(conv, 'absent');
+        if (reason === 'absent') {
+            // Messages stay queued until the next attempt.
+            this._entry(conv, 'sys', `@${login} 님은 지금 클러스터에 없어요`, null);
+            this.emit('open-failed', conv._input ?? login, 'absent');
+            return;
+        }
+        if (reason === 'not-found') {
+            this._entry(conv, 'sys', `@${login}를 찾을 수 없어요`, null);
+            this.emit('open-failed', conv._input ?? login, 'not-found');
+        } else if (reason === 'unreachable') {
+            this._entry(conv, 'sys', '자리에 없거나 Pingoose가 꺼져 있어요', null);
+        }
+        this._undeliverable(conv);
+    }
+
+    _undeliverable(conv) {
+        for (const entry of conv._outbox.splice(0)) this._setEntry(conv, entry, 'unconfirmed');
+    }
+
+    _hello() {
+        const {login = '', name} = this._identity ?? {};
+        return `${HELLO}${JSON.stringify({login, name: typeof name === 'string' ? name.slice(0, MAX_NAME) : undefined})}`;
+    }
+
+    // Connects to a seat ('local' = this machine) with a 3s deadline; done(conn | null).
+    _connect(seat, done) {
+        if (this._open.size >= MAX_CONNECTIONS) {
+            done(null);
+            return;
+        }
+        const dial = ip => {
+            if (this._destroyed) return;
+            if (!ip) {
+                done(null);
+                return;
+            }
+            // Own deadline: SocketClient's timeout would also apply to every later read on the socket.
+            const cancel = new Gio.Cancellable();
+            const abort = this._cancel.connect(() => cancel.cancel());
+            const deadline = this._timeout(CONNECT_TIMEOUT, () => cancel.cancel());
+            const client = new Gio.SocketClient();
+            client.connect_to_host_async(ip, this._peerPort, cancel, (_client, result) => {
+                let socket = null;
+                try { socket = client.connect_to_host_finish(result); } catch (_) { /* Reported as null. */ }
+                this._clearTimer(deadline);
+                this._cancel.disconnect(abort);
+                if (this._destroyed) return;
+                if (socket && this._open.size >= MAX_CONNECTIONS) {
+                    this._release(this._wrap(socket, null));
+                    socket = null;
+                }
+                if (!socket) {
+                    done(null);
+                    return;
+                }
+                const conn = this._wrap(socket, null);
+                conn.seat = seat;
+                done(conn);
+            });
+        };
+        if (seat === 'local') dial('127.0.0.1');
+        else this._dns.forward(`${seat}.${DOMAIN}`, addresses => dial(addresses[0]));
+    }
+
+    // --- internals: connections -----------------------------------------------------------------
+
     _wrap(socket, ip) {
-        const conn = {socket, ip, buffer: new Uint8Array(0), timer: 0, started: ip === null,
-            window: 0, lines: 0, closed: false};
+        const conn = {id: randomId(), socket, ip, outgoing: ip === null, seat: null, conv: null,
+            buffer: new Uint8Array(0), timer: 0, started: ip === null, window: 0, lines: 0, closed: false,
+            hello: null, verified: false, writes: [], writing: false, onHello: null, onLost: null};
         this._open.add(conn);
         return conn;
     }
@@ -219,53 +549,91 @@ var ChatService = class ChatService {
     _accept(socket) {
         let address;
         try { address = socket.get_remote_address().get_address(); } catch (_) {
-            this._closeStream({socket});
+            try { socket.close(null); } catch (_e) { /* Already closed. */ }
             return;
         }
         const ip = address.to_string();
-        if (this._connections >= MAX_CONNECTIONS || (this._perIp.get(ip) ?? 0) >= MAX_PER_IP) {
-            this._closeStream({socket});
+        if (this._destroyed || this._open.size >= MAX_CONNECTIONS || (this._perIp.get(ip) ?? 0) >= MAX_PER_IP) {
+            try { socket.close(null); } catch (_) { /* Already closed. */ }
             return;
         }
-        this._connections++;
         this._perIp.set(ip, (this._perIp.get(ip) ?? 0) + 1);
         const conn = this._wrap(socket, ip);
-        // The first line must arrive soon, even while the reverse lookup below is pending.
+        // The first line must arrive soon, even while the seat lookup below is pending.
         this._arm(conn, FIRST_LINE_TIMEOUT);
-        const admit = name => {
-            const peer = this._peer(peerKey(name ?? ip), name ?? ip);
-            this._record(peer, 'sys', `${name ?? ip} 에서 연결됨`);
-            this._attach(peer, conn);
-        };
         if (address.get_is_loopback()) {
-            admit('localhost');
+            conn.seat = 'local';
+            this._admit(conn);
             return;
         }
-        // Only cluster hosts (or the private network they sit on) may open a chat.
-        Gio.Resolver.get_default().lookup_by_address_async(address, this._cancel, (resolver, result) => {
-            let name = null;
-            try { name = resolver.lookup_by_address_finish(result).toLowerCase().replace(/\.$/, ''); } catch (_) { /* No PTR. */ }
+        // FCrDNS: the PTR name must be a cluster seat whose forward lookup contains this IP.
+        this._dns.reverse(ip, name => {
             if (this._destroyed || conn.closed) return;
-            if (name?.endsWith(`.${DOMAIN}`)) admit(name);
-            else if (address.get_is_site_local()) admit(null);
-            else this._release(conn);
+            const seat = seatOf(name);
+            if (!seat) {
+                this._admit(conn);
+                return;
+            }
+            this._dns.forward(`${seat}.${DOMAIN}`, addresses => {
+                if (this._destroyed || conn.closed) return;
+                if (addresses.includes(ip)) conn.seat = seat;
+                this._admit(conn);
+            });
         });
     }
 
-    // Closes the socket of a connection that is not (or no longer) attached to a peer.
+    // Files an incoming connection under its seat, 'local', or (unverified) its IP.
+    _admit(conn) {
+        let conv;
+        if (conn.seat === 'local') conv = this._conversation('local', 'local');
+        else if (conn.seat) conv = this._conversation(conn.seat, 'seat', {seat: conn.seat});
+        else conv = this._conversation(conn.ip, 'seat', {trust: 'claimed', request: true});
+        this._attach(conv, conn);
+        this._entry(conv, 'sys', `${conn.seat && conn.seat !== 'local' ? conn.seat : conn.ip} 에서 연결됨`, conn);
+    }
+
+    _attach(conv, conn) {
+        conn.conv = conv;
+        conv._conns.push(conn);
+        if (conn.started) this._arm(conn, IDLE_TIMEOUT);
+        this._read(conn);
+        this._changed(conv);
+    }
+
+    // Closes the socket of a connection, attached or not.
     _release(conn) {
         if (conn.closed) return;
         conn.closed = true;
         this._open.delete(conn);
         if (conn.timer) GLib.source_remove(conn.timer);
         conn.timer = 0;
-        this._connections--;
         if (conn.ip !== null) {
             const left = this._perIp.get(conn.ip) - 1;
             if (left) this._perIp.set(conn.ip, left);
             else this._perIp.delete(conn.ip);
         }
-        this._closeStream(conn);
+        try { conn.socket.close(null); } catch (_) { /* Already closed. */ }
+    }
+
+    _drop(conn) {
+        if (conn.closed) return;
+        const conv = conn.conv;
+        this._release(conn);
+        if (!conv) return;
+        const index = conv._conns.indexOf(conn);
+        if (index >= 0) conv._conns.splice(index, 1);
+        if (!this._alive(conv)) return;
+        const wasOnline = conv.online;
+        // A claim still being looked up dies with its connection.
+        if (conv.kind === 'seat' && conv.trust === 'checking' && !conv._conns.some(other => other.hello))
+            conv.trust = conv.seat ? 'seat' : 'claimed';
+        this._changed(conv);
+        if (wasOnline && !conv.online) this._entry(conv, 'sys', '연결 끊김', null);
+        if (conn.onLost) {
+            const lost = conn.onLost;
+            conn.onLost = null;
+            lost();
+        }
     }
 
     // (Re)starts the inactivity deadline; firing closes the connection.
@@ -273,24 +641,14 @@ var ChatService = class ChatService {
         if (conn.timer) GLib.source_remove(conn.timer);
         conn.timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, () => {
             conn.timer = 0;
-            if (conn.peer) this._drop(conn.peer, conn);
-            else this._release(conn);
+            this._drop(conn);
             return GLib.SOURCE_REMOVE;
         });
     }
 
-    _attach(peer, conn) {
-        conn.peer = peer;
-        peer.connections.push(conn);
-        if (conn.started) this._arm(conn, IDLE_TIMEOUT);
-        this._read(peer, conn);
-        this.emit('peer-changed', peer.key);
-        this._flush(peer);
-    }
-
     // Lines are split on raw bytes and decoded one by one, so a multibyte character split
     // across reads stays intact and an over-long line is caught before it is buffered.
-    _read(peer, conn) {
+    _read(conn) {
         conn.socket.get_input_stream().read_bytes_async(MAX_LINE, GLib.PRIORITY_DEFAULT, this._cancel, (stream, result) => {
             let bytes = null;
             try {
@@ -298,7 +656,7 @@ var ChatService = class ChatService {
             } catch (_) { /* Treated as end of stream. */ }
             if (this._destroyed || conn.closed) return;
             if (!bytes?.get_size()) {
-                this._drop(peer, conn);
+                this._drop(conn);
                 return;
             }
             const chunk = bytes.get_data();
@@ -309,22 +667,23 @@ var ChatService = class ChatService {
             for (let end = buffer.indexOf(10); end >= 0; end = buffer.indexOf(10, start)) {
                 const line = buffer.subarray(start, end);
                 start = end + 1;
-                if (line.length > MAX_LINE || !this._line(peer, conn, line)) {
-                    this._drop(peer, conn);
+                if (line.length > MAX_LINE || !this._line(conn, line)) {
+                    this._drop(conn);
                     return;
                 }
+                if (conn.closed) return;
             }
             conn.buffer = buffer.slice(start);
             if (conn.buffer.length > MAX_LINE) {
-                this._drop(peer, conn);
+                this._drop(conn);
                 return;
             }
-            this._read(peer, conn);
+            this._read(conn);
         });
     }
 
     // Handles one received line; returns false when the connection must be closed.
-    _line(peer, conn, bytes) {
+    _line(conn, bytes) {
         let text;
         try {
             text = new TextDecoder('utf-8', {fatal: true}).decode(bytes).replace(/\r$/, '');
@@ -341,46 +700,134 @@ var ChatService = class ChatService {
             }
             if (++conn.lines > LINES_PER_SECOND) return false;
         }
-        if (!text.startsWith(CONTROL) && text.trim() && this._alive(peer)) this._record(peer, 'in', text);
+        if (!this._usable(conn)) return true;
+        if (text.startsWith(HELLO)) return this._receiveHello(conn, text);
+        if (text.startsWith(CONTROL)) return true;
+        if (text.trim()) this._entry(conn.conv, 'in', text, conn);
         return true;
     }
 
-    _flush(peer) {
-        if (peer.writing || !peer.queue.length || !peer.connections.length) return;
-        const conn = peer.connections[peer.connections.length - 1];
-        const text = peer.queue.shift();
-        peer.writing = true;
-        this._arm(conn, IDLE_TIMEOUT);
-        conn.socket.get_output_stream().write_all_async(ByteArray.fromString(`${text}\n`), GLib.PRIORITY_DEFAULT,
-            this._cancel, (stream, result) => {
+    // A hello is only ever a claim (§4.3); one per connection.
+    _receiveHello(conn, text) {
+        const hello = conn.hello ? null : parseHello(text);
+        if (!hello) return false;
+        conn.hello = hello;
+        // The side that was dialled answers only a hello, so chat.py never sees control lines.
+        if (!conn.outgoing) this._write(conn, this._hello());
+        if (conn.onHello) {
+            const handler = conn.onHello;
+            conn.onHello = null;
+            handler(hello);
+            return true;
+        }
+        const conv = conn.conv;
+        if (conv.kind === 'local') return true;
+        if (!conn.seat) {
+            conv.claimedLogin = hello.login;
+            this._setTrust(conv, 'claimed');
+            return true;
+        }
+        if (conv.trust !== 'match') this._setTrust(conv, 'checking');
+        this._lookup(hello.login, {incoming: !conn.outgoing, source: conn.seat}, result => {
+            if (!this._usable(conn)) return;
+            if (!result.error && result.seat === conn.seat) {
+                this._verify(conn, result);
+                return;
+            }
+            conn.conv.claimedLogin = hello.login;
+            this._setTrust(conn.conv, 'claimed');
+            if (!conn.outgoing) conn.conv.request = conn.conv.request || !conn.conv.history.some(entry => entry.dir === 'out');
+            this._changed(conn.conv);
+        });
+        return true;
+    }
+
+    // Seat match for this live connection: file it (and only its own entries) under the login.
+    _verify(conn, result) {
+        conn.verified = true;
+        const from = conn.conv;
+        const conv = this._conversation(result.login, 'login');
+        conv.trust = 'match';
+        conv.login = result.login;
+        conv.name = result.name;
+        conv.avatar = result.avatar;
+        conv.seat = result.seat;
+        conv.claimedLogin = null;
+        conv.request = false;
+        let banner = null;
+        if (from !== conv) {
+            from._conns.splice(from._conns.indexOf(conn), 1);
+            conv._conns.push(conn);
+            conn.conv = conv;
+            const moved = from.history.filter(entry => entry.connId === conn.id);
+            from.history = from.history.filter(entry => entry.connId !== conn.id);
+            const movedIn = moved.filter(entry => entry.dir === 'in').length;
+            const unread = Math.min(from.unread, movedIn);
+            from.unread -= unread;
+            conv.unread += unread;
+            conv.history = [...conv.history, ...moved].sort((a, b) => a.ts - b.ts).slice(-MAX_HISTORY);
+            conv.lastActivity = Math.max(conv.lastActivity, from.lastActivity);
+            banner = moved.filter(entry => entry.dir === 'in').at(-1) ?? null;
+            if (from.trust === 'checking') from.trust = from.seat ? 'seat' : 'claimed';
+            const empty = !from.history.length && !from._conns.length;
+            if (empty) this._convs.delete(from.key);
+            this._changed(conv);
+            this.emit('conversation-moved', from.key, conv.key);
+            if (empty) this.emit('conversation-removed', from.key);
+            else this._changed(from);
+        } else {
+            this._entry(conv, 'sys', `${result.seat} 연결됨`, conn);
+        }
+        this._changed(conv);
+        if (banner) this.emit('notify', conv.key, banner);
+        this._flush(conv);
+    }
+
+    // Login conversations only ever send over a seat-matched connection (§4.4).
+    _sender(conv) {
+        const usable = conv._conns.filter(conn => !conn.closed && (conv.kind !== 'login' || conn.verified));
+        return usable.at(-1) ?? null;
+    }
+
+    _flush(conv) {
+        if (!conv._outbox.length) return;
+        const conn = this._sender(conv);
+        if (!conn) {
+            if (!conv._dialing) this._dial(conv);
+            return;
+        }
+        for (const entry of conv._outbox.splice(0)) {
+            entry.connId = conn.id;
+            this._write(conn, entry.text);
+            this._setEntry(conv, entry, 'legacy');
+        }
+    }
+
+    _write(conn, line) {
+        conn.writes.push(line);
+        this._pump(conn);
+    }
+
+    _pump(conn) {
+        if (conn.writing || conn.closed || !conn.writes.length) return;
+        conn.writing = true;
+        this._arm(conn, conn.started ? IDLE_TIMEOUT : FIRST_LINE_TIMEOUT);
+        conn.socket.get_output_stream().write_all_async(ByteArray.fromString(`${conn.writes.shift()}\n`),
+            GLib.PRIORITY_DEFAULT, this._cancel, (stream, result) => {
                 let ok = true;
                 try { stream.write_all_finish(result); } catch (_) { ok = false; }
-                if (this._destroyed) return;
-                peer.writing = false;
-                if (!ok) {
-                    this._record(peer, 'sys', `전송 실패: ${text}`);
-                    this._drop(peer, conn);
-                }
-                this._flush(peer);
+                conn.writing = false;
+                if (this._destroyed || conn.closed) return;
+                if (!ok) this._drop(conn);
+                else this._pump(conn);
             });
     }
 
-    _drop(peer, conn) {
-        const index = peer.connections.indexOf(conn);
-        if (index < 0) return;
-        peer.connections.splice(index, 1);
-        this._release(conn);
-        if (!this._alive(peer)) return;
-        if (!peer.connections.length) {
-            this._record(peer, 'sys', '연결 끊김');
-            // Messages typed while the link died go out over a fresh connection.
-            if (peer.queue.length) this._connect(peer);
-        }
-        this.emit('peer-changed', peer.key);
-    }
-
-    _closeStream(conn) {
-        try { conn.socket.close(null); } catch (_) { /* Already closed. */ }
+    _stopService() {
+        if (!this._service) return;
+        this._service.stop();
+        this._service.close();
+        this._service = null;
     }
 };
 Signals.addSignalMethods(ChatService.prototype);
