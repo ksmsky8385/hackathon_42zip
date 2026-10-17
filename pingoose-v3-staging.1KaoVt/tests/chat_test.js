@@ -764,6 +764,26 @@ test('open: open-failed is never emitted inside open(), and only for open()', as
     assert(failures() === 2, `send() does not report open-failed (${failures()})`);
 });
 
+test('open: an unknown login leaves no conversation behind', async () => {
+    const f = fixture({listen: false});
+    f.chat.open('nobody');
+    await until(() => f.events.some(([signal, key]) => signal === 'conversation-removed' && key === 'nobody'), 'removed');
+    assert(f.chat.conversation('nobody') === null, 'gone');
+    const failed = f.events.findIndex(([signal, input, reason]) => signal === 'open-failed' && input === 'nobody' && reason === 'not-found');
+    const removed = f.events.findIndex(([signal, key]) => signal === 'conversation-removed' && key === 'nobody');
+    assert(failed >= 0 && failed < removed, 'open-failed first, then removed');
+});
+
+test('open: an unknown login with history keeps its conversation', async () => {
+    const dir = tempDir();
+    writeJson(`${dir}/login-gone.json`, {key: 'gone', kind: 'login', trust: 'match', unread: 0, lastActivity: 1,
+        history: [{id: 'oldentry0001', connId: null, dir: 'in', text: 'old talk', ts: 1, state: null}]});
+    const f = fixture({listen: false, stateDir: dir});
+    f.chat.open('gone');
+    await until(() => f.events.some(([signal]) => signal === 'open-failed'), 'reported');
+    assert(incoming(f.chat, 'gone').includes('old talk'), 'history kept');
+});
+
 test('lookup: concurrent requests are merged and successes cached for 60s', async () => {
     const f = fixture({listen: false});
     f.manual = true;

@@ -608,8 +608,15 @@ var ChatService = class ChatService {
             return;
         }
         if (reason === 'not-found') {
-            this._entry(conv, 'sys', `@${login}를 찾을 수 없어요`, null);
             report('not-found');
+            // A login that does not exist and was never talked to leaves nothing behind.
+            if (!conv.history.some(entry => entry.dir !== 'sys')) {
+                for (const conn of [...conv._conns]) this._drop(conn);
+                this._discard(conv);
+                this.emit('conversation-removed', conv.key);
+                return;
+            }
+            this._entry(conv, 'sys', `@${login}를 찾을 수 없어요`, null);
         } else if (reason === 'unreachable') {
             this._entry(conv, 'sys', '자리에 없거나 Pingoose가 꺼져 있어요', null);
         }
