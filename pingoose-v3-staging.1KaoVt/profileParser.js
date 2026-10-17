@@ -32,22 +32,9 @@ var readProfileDOM = function readProfileDOM(login) {
         }
     }
     const avatar = Array.from(document.images).find(img => /^https:\/\/cdn\.intra\.42\.fr\/users\//.test(img.src));
-    const projects = [];
-    const seen = new Set();
-    for (const link of document.querySelectorAll('a[href]')) {
-        try {
-            const url = new URL(link.href);
-            const match = url.pathname.match(/^\/([a-zA-Z0-9_-]{1,100})\/([a-zA-Z0-9_-]{1,64})\/?$/);
-            if (url.origin !== 'https://projects.intra.42.fr' || !match || match[2] !== login ||
-                !link.textContent.trim() || seen.has(match[1])) continue;
-            seen.add(match[1]);
-            projects.push({name: link.textContent.trim().slice(0, 80), slug: match[1]});
-            if (projects.length === 20) break;
-        } catch (_) {}
-    }
     return JSON.stringify({
         profileLogin: avatar?.src.match(/\/([a-zA-Z0-9_-]+)\.(?:jpg|jpeg|png|webp)(?:[?#]|$)/i)?.[1] || null,
-        projects: projects.length || /\bprojects\b/i.test(text) ? projects : null,
+        projects: null, // Managed via official intrapy projects/ongoing API
         name: document.querySelector('h2')?.textContent.trim().slice(0, 100) || '',
         level: heading ? Number(heading.textContent.trim()) : null,
         progress: progress ? Number(progress[1]) : null,

@@ -239,14 +239,20 @@ const Indicator = GObject.registerClass(class PingooseIndicator extends PanelMen
         const progress = number(data.progress, 100);
         this.profileName.text = typeof data.name === 'string' && data.name.trim() ? data.name.slice(0, 100) : data.login;
         this.profileLogin.text = `@${data.login}`;
-        this.profileLevel.text = `Lv.${level ?? '—'}`;
-        this.profilePercent.text = `(${progress ?? '—'}%)`;
-        this.profileProgress.width = 90 * (progress ?? 0) / 100;
-        this.profilePoints.text = `Ev.P ${number(data.points, 1000000) ?? '—'}`;
-        this.profilePace.text = `Pace ${number(data.pace, 1000) ?? '—'} ·`;
-        this.deadlineCaption.text = ({milestone: 'Milestone Deadline :', ultimate: 'Ultimate Deadline :',
-            blackhole: 'Blackholed at :', alumnization: 'Alumnization :'})[data.deadlineKind] || 'Milestone Deadline :';
-        this.profileDeadline.text = deadlineText(data.deadline);
+        if (level !== null) this.profileLevel.text = `Lv.${level}`;
+        if (progress !== null) {
+            this.profilePercent.text = `(${progress}%)`;
+            this.profileProgress.width = 90 * progress / 100;
+        }
+        const pts = number(data.points, 1000000);
+        if (pts !== null) this.profilePoints.text = `Ev.P ${pts}`;
+        const pc = number(data.pace, 1000);
+        if (pc !== null) this.profilePace.text = `Pace ${pc} ·`;
+        if (data.deadline) {
+            this.deadlineCaption.text = ({milestone: 'Milestone Deadline :', ultimate: 'Ultimate Deadline :',
+                blackhole: 'Blackholed at :', alumnization: 'Alumnization :'})[data.deadlineKind] || 'Milestone Deadline :';
+            this.profileDeadline.text = deadlineText(data.deadline);
+        }
         if (number(data.pace, 1000) === 24 && this.profileDeadline.text !== '—')
             this.profileDeadline.add_style_class_name('pingoose-deadline-danger');
         else
@@ -550,6 +556,11 @@ class Pingoose {
             this._indicator.todayTime.text = `Today: ${format(message.todayMinutes)}`;
             this._indicator.studyReady = Number.isInteger(message.monthMinutes) && Number.isInteger(message.todayMinutes);
             this._indicator.checkProfileReady();
+            return;
+        }
+        if (message.type === 'profile-projects') {
+            if (message.login !== GLib.get_user_name()) return;
+            this._indicator.updateProjects({ login: message.login, projects: message.projects });
             return;
         }
         if (message.type === 'signed-out') { this._clearProfile(); return; }

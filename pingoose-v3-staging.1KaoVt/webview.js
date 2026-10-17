@@ -539,7 +539,7 @@ class Worker {
             this.nextProfileRead = now() + 3;
             this.view.reload_bypass_cache();
         }
-        if (!TEST && this.auth) { this.refreshLogtime(); this.pollAgenda(); }
+        if (!TEST && this.auth) { this.refreshLogtime(); this.pollAgenda(); this.pollProjects(); }
         if (!TEST && this.auth && now() >= this.nextProfileRead) this.readProfile();
         if (!this.auth && now() >= this.reloadAt) {
             this.reloadAt = Infinity;
@@ -604,6 +604,46 @@ class Worker {
                 }
                 finish(index, rows);
             });
+        });
+    }
+
+    pollProjects() {
+        if (!this.auth || this.projectsPending || now() < (this.nextProjectsPoll || 0) || now() < this.notBefore) return;
+        const identity = this.auth;
+        this.projectsPending = true;
+        this.nextProjectsPoll = now() + 20;
+
+        const url = 'https://intrapy.intra.42.fr/api/v1/users/me/projects/ongoing?cursus_id=21';
+        const message = Soup.Message.new('GET', url);
+        message.set_flags(Soup.MessageFlags.NO_REDIRECT);
+        message.request_headers.append('Authorization', identity.header);
+        message.request_headers.append('Content-Type', 'application/json');
+        message.request_headers.append('Origin', 'https://profile-v3.intra.42.fr');
+        message.request_headers.append('Referer', 'https://profile-v3.intra.42.fr/');
+
+        this.session.send_async(message, null, (session, result) => {
+            this.projectsPending = false;
+            if (stopped || this.auth !== identity) return;
+            try {
+                const stream = session.send_finish(result);
+                if (message.status_code === 200) {
+                    const bytes = stream.read_bytes(65536, null).get_data();
+                    if (bytes && bytes.length) {
+                        const json = JSON.parse(ByteArray.toString(bytes));
+                        if (Array.isArray(json)) {
+                            const projects = json.map(item => ({
+                                name: item.project_name || item.name || '',
+                                slug: item.project_slug || item.slug || ''
+                            })).filter(p => p.name);
+                            emit({
+                                type: 'profile-projects',
+                                login: identity.login,
+                                projects: projects
+                            });
+                        }
+                    }
+                }
+            } catch (_) {}
         });
     }
 
