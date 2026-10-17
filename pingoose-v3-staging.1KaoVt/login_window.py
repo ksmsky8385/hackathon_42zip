@@ -87,9 +87,52 @@ class LoginWindow:
         with open(session_file, "w", encoding="utf-8") as f:
             json.dump(session_data, f, indent=2)
 
+        # Download avatar image before exiting
+        login_name = claims.get("preferred_username", "slim")
+        self.download_avatar(login_name)
+
         # Output to extension.js via stdout
         print(json.dumps({"status": "success", "token": token}), flush=True)
         GLib.idle_add(Gtk.main_quit)
+
+    def download_avatar(self, login="slim"):
+        dest_jpg = self.state_dir / "profile-avatar.jpg"
+        dest_raw = self.state_dir / "profile-avatar"
+        if dest_jpg.exists() and dest_jpg.stat().st_size > 1000:
+            return
+
+        import urllib.request, http.cookiejar, sqlite3, shutil, tempfile
+        sqlite_file = self.data_dir / "cookies.sqlite"
+        if not sqlite_file.exists():
+            return
+
+        cj = http.cookiejar.CookieJar()
+        try:
+            tmp = tempfile.mktemp()
+            shutil.copyfile(str(sqlite_file), tmp)
+            conn = sqlite3.connect(tmp)
+            for name, val, host, path, exp, sec in conn.execute(
+                "SELECT name, value, host, path, expiry, isSecure FROM moz_cookies"
+            ):
+                cj.set_cookie(http.cookiejar.Cookie(
+                    version=0, name=name, value=val, port=None, port_specified=False,
+                    domain=host, domain_specified=True, domain_initial_dot=host.startswith("."),
+                    path=path, path_specified=True, secure=bool(sec), expires=exp,
+                    discard=False, comment=None, comment_url=None, rest={}
+                ))
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+            avatar_url = f"https://cdn.intra.42.fr/users/a413760d6a5e654f33be49b54cfd824c/{login}.jpg"
+            req = urllib.request.Request(avatar_url, headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:157.0) Gecko/20100101 Firefox/157.0",
+                "Referer": "https://profile-v3.intra.42.fr/",
+            })
+            with opener.open(req, timeout=5) as resp:
+                data = resp.read()
+                if len(data) > 1000:
+                    with open(dest_jpg, "wb") as f: f.write(data)
+                    with open(dest_raw, "wb") as f: f.write(data)
+        except Exception:
+            pass
 
     def on_destroy(self, *args):
         Gtk.main_quit()
