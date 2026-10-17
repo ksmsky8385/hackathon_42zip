@@ -169,8 +169,8 @@ function plainService(listen) {
 }
 
 // A ChatService with scripted lookups (`seats`), DNS (`reverse`, `forward`) and clock (`now`).
-function fixture({login = 'a', listen = true, peerPort = null, stateDir = null} = {}) {
-    const f = {calls: [], seats: {}, reverse: {}, forward: {}, now: 1e12, manual: false, pending: [], events: []};
+function fixture({login = 'a', listen = true, peerPort = null, stateDir = null, now = 1e12} = {}) {
+    const f = {calls: [], seats: {}, reverse: {}, forward: {}, now, manual: false, pending: [], events: []};
     f.port = port();
     const table = (map, key, fallback) => typeof map === 'function' ? map(key) : map[key] ?? fallback;
     f.answer = name => {
@@ -922,7 +922,7 @@ test('block: an unverified claim is blocked by IP, never by the claimed login', 
     client.send(`${hello('b')}spam\n`);
     await until(() => incoming(f.chat, LAN).includes('spam'), 'claimed conversation');
     f.chat.block(LAN);
-    assert(f.chat.blocked.length === 1 && f.chat.blocked[0].label === LAN, `blocked: ${JSON.stringify(f.chat.blocked)}`);
+    assert(f.chat.blocked.length === 1 && f.chat.blocked[0].label.startsWith(LAN) && f.chat.blocked[0].id === `ip:${LAN}`, `blocked: ${JSON.stringify(f.chat.blocked)}`);
     assert(!f.chat.blocked.some(item => item.label.includes('b') && !LAN.includes('b')), 'login b not blocked');
     assert(!f.chat.conversations.some(conv => conv.key === LAN), 'hidden from the list');
     await until(() => client.closed, 'connection closed');
@@ -1063,6 +1063,51 @@ test('ack: two ChatServices confirm end to end', async () => {
     const entry = outgoing(a.chat, 'b')[0];
     await until(() => entry.state === 'sent', 'sent');
     assert(incoming(b.chat, 'local').join('|') === 'hello real b', 'B shows it once');
+});
+
+const DAY = 24 * 3600 * 1000;
+
+test('block: seat/IP blocks expire after LIMITS.blockTtl, login blocks stay', async () => {
+    const dir = tempDir();
+    const f = fixture({stateDir: dir});
+    f.reverse[LAN] = 'c2r3s4.attacker.test';
+    const client = await lanClient(f.port);
+    client.send(`${hello('x')}spam\n`);
+    await until(() => incoming(f.chat, LAN).includes('spam'), 'claimed conversation');
+    f.chat.block(LAN);
+    f.chat.open('b');
+    f.chat.block('b');
+    const rules = () => readJson(`${dir}/blocked.json`);
+    assert(rules().find(rule => rule.kind === 'ip').expiresAt === 1e12 + DAY, 'IP block expires in 24h');
+    assert(rules().find(rule => rule.kind === 'login').expiresAt === null, 'login block is permanent');
+    assert(rules().every(rule => !('label' in rule)), 'label is not stored');
+    f.now += DAY - 1;
+    assert(f.chat.blocked.length === 2, 'still blocked just before expiry');
+    f.now += 2;
+    assert(f.chat.blocked.map(item => item.label).join('|') === '@b', `only the login block left: ${JSON.stringify(f.chat.blocked)}`);
+    assert(f.chat.conversations.some(conv => conv.key === LAN), 'expired conversation shown again');
+    assert(rules().length === 1 && rules()[0].kind === 'login', 'expired rule removed from the file');
+    const back = await lanClient(f.port);
+    back.send('hello again\n');
+    await until(() => incoming(f.chat, LAN).includes('hello again'), 'expired source accepted again');
+});
+
+test('block: expiresAt survives a restart unchanged', async () => {
+    const dir = tempDir();
+    const f = fixture({listen: false, stateDir: dir});
+    f.chat.open('c9r9s9');
+    f.chat.block('c9r9s9');
+    const expiresAt = readJson(`${dir}/blocked.json`)[0].expiresAt;
+    assert(expiresAt === 1e12 + DAY, 'expires 24h after blocking');
+    f.chat.destroy();
+    const later23h = fixture({listen: false, stateDir: dir, now: 1e12 + 23 * 3600 * 1000});
+    assert(later23h.chat.blocked.length === 1 && !later23h.chat.conversations.some(conv => conv.key === 'c9r9s9'), 'still blocked after restart');
+    assert(readJson(`${dir}/blocked.json`)[0].expiresAt === expiresAt, 'not reset by the restart');
+    assert(/c9r9s9/.test(later23h.chat.blocked[0].label), 'label shows the seat');
+    later23h.chat.destroy();
+    const later25h = fixture({listen: false, stateDir: dir, now: 1e12 + 25 * 3600 * 1000});
+    assert(!later25h.chat.blocked.length && later25h.chat.conversations.some(conv => conv.key === 'c9r9s9'), 'expired on load');
+    assert(readJson(`${dir}/blocked.json`).length === 0, 'pruned on load and written back');
 });
 
 async function main() {

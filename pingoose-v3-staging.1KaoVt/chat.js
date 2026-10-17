@@ -16,6 +16,7 @@ var LIMITS = {
     perIp: 2,               // accepted connections per (normalised) source address
     unverifiedIdle: 60,     // s without traffic: chat.py/legacy, claimed or still checking
     trustedIdle: 600,       // s without traffic: seat match or local
+    blockTtl: 24 * 3600 * 1000,  // ms a seat/IP block lasts; login blocks are permanent
 };
 const SEAT = /^c[0-9]+r[0-9]+s[0-9]+$/;
 const SEAT_HOST = /^(c[0-9]+r[0-9]+s[0-9]+)\.42gyeongsan\.kr$/;
@@ -291,13 +292,14 @@ var ChatService = class ChatService {
     block(key) {
         const conv = this._convs.get(key);
         if (!conv) return;
+        // A seat or IP is someone else's tomorrow, so those rules expire.
+        const expiresAt = this._now() + LIMITS.blockTtl;
         let rule;
-        if (conv.kind === 'login') rule = {kind: 'login', value: conv.key, label: `@${conv.key}`};
-        else if (conv.kind === 'local') rule = {kind: 'seat', value: 'local', label: 'local'};
-        else if (conv.seat) rule = {kind: 'seat', value: conv.seat, label: conv.seat};
-        else rule = {kind: 'ip', value: conv.key, label: conv.key};
-        rule.id = `${rule.kind}:${rule.value}`;
-        if (!this._blocked.some(other => other.id === rule.id)) this._blocked.push(rule);
+        if (conv.kind === 'login') rule = this._rule('login', conv.key, null);
+        else if (conv.kind === 'local') rule = this._rule('seat', 'local', expiresAt);
+        else if (conv.seat) rule = this._rule('seat', conv.seat, expiresAt);
+        else rule = this._rule('ip', conv.key, expiresAt);
+        if (!this._rules().some(other => other.id === rule.id)) this._blocked.push(rule);
         this._saveBlocked();
         for (const conn of [...conv._conns]) this._drop(conn);
         this.emit('conversation-removed', key);
@@ -314,7 +316,7 @@ var ChatService = class ChatService {
     }
 
     get blocked() {
-        return this._blocked.map(({id, label}) => ({id, label}));
+        return this._rules().map(({id, label}) => ({id, label}));
     }
 
     // --- internals: conversations ---------------------------------------------------------------
@@ -369,7 +371,7 @@ var ChatService = class ChatService {
     }
 
     _isBlocked(conv) {
-        return this._blocked.some(rule => this._matches(rule, conv));
+        return this._rules().some(rule => this._matches(rule, conv));
     }
 
     _setTrust(conv, trust) {
@@ -703,7 +705,7 @@ var ChatService = class ChatService {
 
     // Files an incoming connection under its seat, 'local', or (unverified) its IP.
     _admit(conn) {
-        if (this._blocked.some(rule => (rule.kind === 'seat' && rule.value === conn.seat) || (rule.kind === 'ip' && rule.value === conn.ip))) {
+        if (this._rules().some(rule => (rule.kind === 'seat' && rule.value === conn.seat) || (rule.kind === 'ip' && rule.value === conn.ip))) {
             this._release(conn);
             return;
         }
@@ -948,7 +950,7 @@ var ChatService = class ChatService {
     // Seat match for this live connection: file it (and only its own entries) under the login.
     _verify(conn, result) {
         const from = conn.conv;
-        if (this._blocked.some(rule => rule.kind === 'login' && rule.value === result.login)) {
+        if (this._rules().some(rule => rule.kind === 'login' && rule.value === result.login)) {
             // Drop what this connection said before it was recognised, too.
             const own = from.history.filter(entry => entry.connId === conn.id && entry.dir === 'in').length;
             from.history = from.history.filter(entry => entry.connId !== conn.id);
@@ -1075,8 +1077,10 @@ var ChatService = class ChatService {
         }
         const blocked = this._readJson(directory.get_child('blocked.json'));
         if (Array.isArray(blocked)) {
+            // Login rules are permanent (expiresAt null); seat/IP rules must carry their expiry.
             this._blocked = blocked.filter(rule => ['login', 'seat', 'ip'].includes(rule?.kind) && typeof rule.value === 'string' &&
-                typeof rule.label === 'string').map(({kind, value, label}) => ({id: `${kind}:${value}`, kind, value, label}));
+                (rule.kind === 'login' ? rule.expiresAt === null : Number.isFinite(rule.expiresAt)))
+                .map(({kind, value, expiresAt}) => this._rule(kind, value, expiresAt));
         }
         let files = null;
         try {
@@ -1088,6 +1092,7 @@ var ChatService = class ChatService {
                 if (name.endsWith('.json') && name !== 'blocked.json') this._restore(name, this._readJson(directory.get_child(name)));
             }
         } catch (_) { /* Keep whatever loaded. */ } finally { files?.close(null); }
+        this._rules();
     }
 
     _readJson(file) {
@@ -1179,9 +1184,33 @@ var ChatService = class ChatService {
         } catch (_) { /* Best effort at shutdown. */ }
     }
 
+    _rule(kind, value, expiresAt) {
+        let label = kind === 'login' ? `@${value}` : value;
+        if (expiresAt !== null)
+            label += ` · ${GLib.DateTime.new_from_unix_local(Math.floor(expiresAt / 1000)).format('%-m월 %-d일 %H:%M')}까지`;
+        return {id: `${kind}:${value}`, kind, value, expiresAt, label};
+    }
+
+    // Live rules; expired ones are dropped here (and written back) whenever blocks are consulted.
+    _rules() {
+        const now = this._now();
+        const expired = this._blocked.filter(rule => rule.expiresAt !== null && rule.expiresAt <= now);
+        if (!expired.length) return this._blocked;
+        this._blocked = this._blocked.filter(rule => !expired.includes(rule));
+        this._saveBlocked();
+        // Conversations that reappear are announced outside the call that noticed the expiry.
+        if (!this._destroyed) this._timeout(0, () => {
+            for (const conv of this._convs.values()) {
+                if (expired.some(rule => this._matches(rule, conv))) this._changed(conv);
+            }
+        });
+        return this._blocked;
+    }
+
     _saveBlocked() {
         if (!this._stateDir) return;
-        const rules = this._blocked.map(({kind, value, label}) => ({kind, value, label}));
+        // The label is derived for display only and never stored or read back.
+        const rules = this._blocked.map(({kind, value, expiresAt}) => ({kind, value, expiresAt}));
         try {
             Gio.File.new_for_path(GLib.build_filenamev([this._stateDir, 'blocked.json'])).replace_contents(
                 ByteArray.fromString(JSON.stringify(rules)), null, false,
