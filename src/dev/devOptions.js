@@ -14,4 +14,5 @@ function addOptions(settings, sendTest, addEvaluation) {
     });
     menu.menu.addMenuItem(evaluation);
     settings.addMenuItem(menu);
+    return menu;
 }
